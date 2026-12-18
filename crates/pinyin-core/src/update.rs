@@ -110,20 +110,24 @@ pub fn parse_scel(b: &[u8]) -> io::Result<Vec<(String, Vec<SylId>, u32)>> {
         let u: Vec<u16> = s.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&u)
     };
+    // The table starts with an entry count. In older files the words begin at
+    // 0x2628; newer files have a longer table and the words follow it directly.
+    let count = u16_at(PY_AT).unwrap_or(0) as usize;
     let mut table: HashMap<u16, Option<SylId>> = HashMap::new();
     let mut pos = PY_AT + 4;
-    while pos + 4 <= WORDS_AT {
+    for _ in 0..count {
         let (Some(idx), Some(len)) = (u16_at(pos), u16_at(pos + 2)) else { break };
         let len = len as usize;
-        if len == 0 || pos + 4 + len > WORDS_AT {
+        if len == 0 || pos + 4 + len > b.len() {
             break;
         }
         let py = utf16(&b[pos + 4..pos + 4 + len]);
         table.insert(idx, syllable::id_of(&py));
         pos += 4 + len;
     }
+    let words_at = pos.max(WORDS_AT);
     let mut out = Vec::new();
-    let mut pos = WORDS_AT;
+    let mut pos = words_at;
     while pos + 4 <= b.len() {
         let (Some(same), Some(plen)) = (u16_at(pos), u16_at(pos + 2)) else { break };
         pos += 4;
@@ -241,6 +245,7 @@ mod tests {
         let mut syls: Vec<&str> = words.iter().flat_map(|w| w.1.iter().copied()).collect();
         syls.sort();
         syls.dedup();
+        b[0x1540..0x1542].copy_from_slice(&(syls.len() as u16).to_le_bytes());
         let mut pos = 0x1540 + 4;
         for (i, s) in syls.iter().enumerate() {
             let u: Vec<u8> = s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
@@ -276,6 +281,15 @@ mod tests {
         assert_eq!(syllable::format_key(&words[0].1), "jue jue zi");
         assert_eq!(words[0].2, 42);
         assert!(parse_scel(b"nope").is_err());
+    }
+
+    /// A real "网络流行新词" file, when present (newer layout: longer pinyin table).
+    #[test]
+    fn real_sogou_file() {
+        let Ok(data) = fs::read("/tmp/sogou/new.scel") else { return };
+        let words = parse_scel(&data).unwrap();
+        assert!(words.len() > 1000, "{}", words.len());
+        assert!(words.iter().any(|w| w.0 == "阿斌" && syllable::format_key(&w.1) == "a bin"));
     }
 
     #[test]
