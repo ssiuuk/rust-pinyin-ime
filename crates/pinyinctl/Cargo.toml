@@ -1,0 +1,13 @@
+[package]
+name = "pinyinctl"
+version.workspace = true
+edition.workspace = true
+description = "Command-line companion for the Rust Pinyin IME: dictionaries, updates, Google Drive sync"
+
+[dependencies]
+pinyin-core = { path = "../pinyin-core" }
+pinyin-sync = { path = "../pinyin-sync" }
+ureq = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

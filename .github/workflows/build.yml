@@ -1,0 +1,19 @@
+name: build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
+      - name: Build, test and package
+        shell: bash
+        env:
+          TOOLCHAIN: msvc
+        run: |
+          export PATH="$PATH:/c/Program Files (x86)/NSIS"
+          ./scripts/build-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustPinyin-Setup
+          path: dist/RustPinyin-Setup-*.exe

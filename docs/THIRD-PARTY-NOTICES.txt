@@ -1,0 +1,21 @@
+Third-party notices for Rust Pinyin
+
+Dictionary data
+---------------
+data/sys.pyd is compiled from the word lists of rime-ice (雾凇拼音),
+https://github.com/iDvel/rime-ice (cn_dicts/8105, base and ext), licensed under
+the GNU General Public License v3.0. The unmodified source lists are available
+from that repository; scripts/build-release.sh shows exactly how they are compiled.
+
+Online phrase updates download, at your request, word lists from the sources in
+%APPDATA%\RustPinyin\sources.txt (by default rime-ice and Sogou's public
+"网络流行新词" cell dictionary). Those lists remain under their owners' terms.
+
+No data or code from Google Pinyin is included.
+
+Rust crates
+-----------
+windows / windows-core / windows-sys (MIT or Apache-2.0), memmap2 (MIT or
+Apache-2.0), ureq (MIT or Apache-2.0), rustls and its dependencies (Apache-2.0,
+ISC, MIT), serde_json (MIT or Apache-2.0), sha2 (MIT or Apache-2.0), base64 (MIT
+or Apache-2.0), getrandom (MIT or Apache-2.0), embed-resource (MIT).

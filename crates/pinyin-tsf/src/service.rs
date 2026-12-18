@@ -1,0 +1,477 @@
+//! The text service: receives keys from TSF, drives the typing session and writes
+//! the composition and committed text into the document.
+
+use crate::candwin::{CandidateWindow, View};
+use crate::display::{AttributeEnum, InputAttribute};
+use crate::edit::EditSession;
+use crate::keys;
+use pinyin_core::{default_dirs, Engine, Session, Settings};
+use std::cell::RefCell;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use windows::core::{implement, ComObject, IUnknownImpl, Interface, Ref, Result, BOOL, GUID};
+use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LSHIFT, VK_RSHIFT, VK_SHIFT};
+use windows::Win32::UI::TextServices::*;
+
+/// One engine per process, shared by every text service instance (one per UI
+/// thread). Dictionaries are memory-mapped, so processes share the big files too.
+fn engine() -> MutexGuard<'static, Engine> {
+    static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
+    let m = ENGINE.get_or_init(|| {
+        let (sys, user) = default_dirs();
+        Mutex::new(Engine::load(&sys, &user))
+    });
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+struct Inner {
+    thread_mgr: Option<ITfThreadMgr>,
+    client_id: u32,
+    thread_mgr_cookie: Option<u32>,
+    composition: Option<ITfComposition>,
+    session: Session,
+    window: Option<CandidateWindow>,
+    shift_pending: bool,
+    attr_atom: Option<u32>,
+}
+
+#[implement(ITfTextInputProcessorEx, ITfKeyEventSink, ITfCompositionSink, ITfThreadMgrEventSink, ITfDisplayAttributeProvider)]
+pub struct TextService {
+    inner: crate::sta::Sta<RefCell<Inner>>,
+}
+
+impl TextService {
+    pub fn new() -> Self {
+        crate::dll::REFS.fetch_add(1, Ordering::SeqCst);
+        let (_, user_dir) = default_dirs();
+        TextService {
+            inner: crate::sta::Sta::new(RefCell::new(Inner {
+                thread_mgr: None,
+                client_id: 0,
+                thread_mgr_cookie: None,
+                composition: None,
+                session: Session::new(Settings::load(&user_dir)),
+                window: None,
+                shift_pending: false,
+                attr_atom: None,
+            })),
+        }
+    }
+}
+
+impl Drop for TextService {
+    fn drop(&mut self) {
+        crate::dll::REFS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn i4_variant(v: i32) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_I4,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 { lVal: v },
+            }),
+        },
+    }
+}
+
+/// The system caret of the focused window, in screen coordinates.
+fn caret_rect() -> RECT {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetGUIThreadInfo, GUITHREADINFO};
+    unsafe {
+        let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(0, &mut gti).is_ok() && !gti.hwndCaret.is_invalid() {
+            let mut tl = windows::Win32::Foundation::POINT { x: gti.rcCaret.left, y: gti.rcCaret.top };
+            let mut br = windows::Win32::Foundation::POINT { x: gti.rcCaret.right, y: gti.rcCaret.bottom };
+            let _ = ClientToScreen(gti.hwndCaret, &mut tl);
+            let _ = ClientToScreen(gti.hwndCaret, &mut br);
+            return RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+        }
+        let mut p = windows::Win32::Foundation::POINT::default();
+        let _ = GetCursorPos(&mut p);
+        RECT { left: p.x, top: p.y, right: p.x, bottom: p.y + 16 }
+    }
+}
+
+/// Moves the caret to the end of `range`.
+unsafe fn caret_to_end(ec: u32, ctx: &ITfContext, range: &ITfRange) -> Result<()> {
+    let r = range.Clone()?;
+    r.Collapse(ec, TF_ANCHOR_END)?;
+    let sel = TF_SELECTION {
+        range: ManuallyDrop::new(Some(r)),
+        style: TF_SELECTIONSTYLE { ase: TF_AE_NONE, fInterimChar: false.into() },
+    };
+    let res = ctx.SetSelection(ec, std::slice::from_ref(&sel));
+    drop(ManuallyDrop::into_inner(sel.range));
+    res
+}
+
+impl TextService_Impl {
+    fn this(&self) -> ComObject<TextService> {
+        self.to_object()
+    }
+
+    /// Starts an edit session that brings the document in line with the session:
+    /// commits finished text, updates the composition, moves the candidate window.
+    fn sync_document(&self, ctx: &ITfContext) -> Result<()> {
+        let client_id = self.inner.borrow().client_id;
+        let this = self.this();
+        let ctx2 = ctx.clone();
+        let es = EditSession::create(move |ec| this.update_document(ec, &ctx2));
+        // SAFETY: ctx is a live context; es is a valid edit session.
+        unsafe { ctx.RequestEditSession(client_id, &es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE)?.ok() }
+    }
+
+    fn update_document(&self, ec: u32, ctx: &ITfContext) -> Result<()> {
+        let (commit, composing, preedit, attr) = {
+            let mut i = self.inner.borrow_mut();
+            (i.session.take_commit(), i.session.is_composing(), i.session.preedit(), i.attr_atom)
+        };
+        unsafe {
+            if let Some(text) = commit {
+                let comp = self.inner.borrow_mut().composition.take();
+                if let Some(comp) = comp {
+                    let range = comp.GetRange()?;
+                    range.SetText(ec, 0, &wide(&text))?;
+                    if let Ok(prop) = ctx.GetProperty(&GUID_PROP_ATTRIBUTE) {
+                        let _ = prop.Clear(ec, &range);
+                    }
+                    caret_to_end(ec, ctx, &range)?;
+                    comp.EndComposition(ec)?;
+                } else {
+                    let ias: ITfInsertAtSelection = ctx.cast()?;
+                    let range = ias.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &wide(&text))?;
+                    caret_to_end(ec, ctx, &range)?;
+                }
+            }
+
+            if composing {
+                let existing = self.inner.borrow().composition.clone();
+                let comp = match existing {
+                    Some(c) => c,
+                    None => {
+                        let ias: ITfInsertAtSelection = ctx.cast()?;
+                        let range = ias.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])?;
+                        let cc: ITfContextComposition = ctx.cast()?;
+                        let sink: ITfCompositionSink = self.to_interface();
+                        let c = cc.StartComposition(ec, &range, &sink)?;
+                        self.inner.borrow_mut().composition = Some(c.clone());
+                        c
+                    }
+                };
+                let range = comp.GetRange()?;
+                range.SetText(ec, 0, &wide(&preedit))?;
+                if let (Some(atom), Ok(prop)) = (attr, ctx.GetProperty(&GUID_PROP_ATTRIBUTE)) {
+                    let v = i4_variant(atom as i32);
+                    let _ = prop.SetValue(ec, &range, &v);
+                }
+                caret_to_end(ec, ctx, &range)?;
+
+                let mut rect = RECT::default();
+                let mut clipped = BOOL::default();
+                if let Ok(view) = ctx.GetActiveView() {
+                    let _ = view.GetTextExt(ec, &range, &mut rect, &mut clipped);
+                }
+                if rect.right == rect.left && rect.bottom == rect.top {
+                    // Some apps report no layout yet; fall back to the caret.
+                    rect = caret_rect();
+                }
+                self.show_candidates(rect);
+            } else {
+                let comp = self.inner.borrow_mut().composition.take();
+                if let Some(comp) = comp {
+                    // Composition cancelled (Escape/Backspace): remove the preedit.
+                    let range = comp.GetRange()?;
+                    range.SetText(ec, 0, &[])?;
+                    comp.EndComposition(ec)?;
+                }
+                self.hide_candidates();
+            }
+        }
+        Ok(())
+    }
+
+    fn show_candidates(&self, anchor: RECT) {
+        let i = self.inner.borrow();
+        let Some(w) = &i.window else { return };
+        let pv = i.session.page_view();
+        let view = View {
+            pinyin: i.session.remaining_display().to_string(),
+            items: pv.items.iter().map(|c| c.text.clone()).collect(),
+            highlight: pv.highlight,
+            has_prev: pv.has_prev,
+            has_next: pv.has_next,
+        };
+        w.show(view, anchor);
+    }
+
+    fn hide_candidates(&self) {
+        if let Some(w) = &self.inner.borrow().window {
+            w.hide();
+        }
+    }
+
+    /// The context of the current composition, if any.
+    fn composition_context(&self) -> Option<ITfContext> {
+        let comp = self.inner.borrow().composition.clone()?;
+        unsafe { comp.GetRange().ok()?.GetContext().ok() }
+    }
+
+    /// Ends a composition without a key (focus moved): keeps the typed text.
+    fn abandon_composition(&self) {
+        let ctx = self.composition_context();
+        self.inner.borrow_mut().session.reset();
+        self.hide_candidates();
+        let Some(ctx) = ctx else { return };
+        let client_id = self.inner.borrow().client_id;
+        let this = self.this();
+        let es = EditSession::create(move |ec| {
+            let comp = this.inner.borrow_mut().composition.take();
+            if let Some(comp) = comp {
+                unsafe { comp.EndComposition(ec)? };
+            }
+            Ok(())
+        });
+        unsafe {
+            let _ = ctx.RequestEditSession(client_id, &es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE);
+        }
+    }
+
+    fn on_candidate_click(&self, index: usize) {
+        {
+            let mut i = self.inner.borrow_mut();
+            let mut e = engine();
+            i.session.choose_on_page(&mut e, index);
+        }
+        if let Some(ctx) = self.composition_context() {
+            let _ = self.sync_document(&ctx);
+        }
+    }
+
+    fn activate(&self, tm: &ITfThreadMgr, tid: u32) -> Result<()> {
+        {
+            let mut i = self.inner.borrow_mut();
+            i.thread_mgr = Some(tm.clone());
+            i.client_id = tid;
+        }
+        unsafe {
+            let source: ITfSource = tm.cast()?;
+            let sink: ITfThreadMgrEventSink = self.to_interface();
+            let cookie = source.AdviseSink(&ITfThreadMgrEventSink::IID, &sink)?;
+            self.inner.borrow_mut().thread_mgr_cookie = Some(cookie);
+
+            let km: ITfKeystrokeMgr = tm.cast()?;
+            let ks: ITfKeyEventSink = self.to_interface();
+            km.AdviseKeyEventSink(tid, &ks, true)?;
+
+            if let Ok(cats) = CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) {
+                if let Ok(atom) = cats.RegisterGUID(&GUID::from_u128(crate::GUID_DISPLAY_ATTRIBUTE_INPUT)) {
+                    self.inner.borrow_mut().attr_atom = Some(atom);
+                }
+            }
+        }
+        let window = CandidateWindow::new();
+        if let Some(w) = &window {
+            // The window holds a reference back to us; dropped in deactivate().
+            let this = self.this();
+            w.set_on_click(Some(Box::new(move |i| this.on_candidate_click(i))));
+        }
+        self.inner.borrow_mut().window = window;
+        // Load dictionaries now rather than on the first key press.
+        drop(engine());
+        Ok(())
+    }
+
+    fn deactivate(&self) -> Result<()> {
+        self.abandon_composition();
+        let (tm, tid, cookie, window) = {
+            let mut i = self.inner.borrow_mut();
+            (i.thread_mgr.take(), i.client_id, i.thread_mgr_cookie.take(), i.window.take())
+        };
+        if let Some(w) = window {
+            w.set_on_click(None);
+            drop(w);
+        }
+        if let Some(tm) = tm {
+            unsafe {
+                if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
+                    let _ = km.UnadviseKeyEventSink(tid);
+                }
+                if let (Some(c), Ok(src)) = (cookie, tm.cast::<ITfSource>()) {
+                    let _ = src.UnadviseSink(c);
+                }
+            }
+        }
+        let _ = engine().user.compact();
+        Ok(())
+    }
+
+    fn is_shift(vk: u32) -> bool {
+        vk == VK_SHIFT.0 as u32 || vk == VK_LSHIFT.0 as u32 || vk == VK_RSHIFT.0 as u32
+    }
+
+    fn test_key(&self, wparam: WPARAM, lparam: LPARAM) -> bool {
+        let vk = wparam.0 as u32;
+        let mut i = self.inner.borrow_mut();
+        if Self::is_shift(vk) {
+            i.shift_pending = true;
+            return false;
+        }
+        i.shift_pending = false;
+        match keys::translate(vk, lparam.0) {
+            Some(k) => i.session.wants(k, keys::modifiers()),
+            None => false,
+        }
+    }
+}
+
+impl ITfTextInputProcessor_Impl for TextService_Impl {
+    fn Activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
+        let tm = ptim.ok()?;
+        self.activate(tm, tid)
+    }
+    fn Deactivate(&self) -> Result<()> {
+        self.deactivate()
+    }
+}
+
+impl ITfTextInputProcessorEx_Impl for TextService_Impl {
+    fn ActivateEx(&self, ptim: Ref<ITfThreadMgr>, tid: u32, _flags: u32) -> Result<()> {
+        let tm = ptim.ok()?;
+        self.activate(tm, tid)
+    }
+}
+
+impl ITfKeyEventSink_Impl for TextService_Impl {
+    fn OnSetFocus(&self, foreground: BOOL) -> Result<()> {
+        if !foreground.as_bool() {
+            self.hide_candidates();
+        } else {
+            engine().refresh();
+        }
+        Ok(())
+    }
+
+    fn OnTestKeyDown(&self, _pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        Ok(self.test_key(wparam, lparam).into())
+    }
+
+    fn OnKeyDown(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        if !self.test_key(wparam, lparam) {
+            return Ok(false.into());
+        }
+        let Some(key) = keys::translate(wparam.0 as u32, lparam.0) else { return Ok(false.into()) };
+        let handled = {
+            let mut i = self.inner.borrow_mut();
+            let mut e = engine();
+            i.session.process(&mut e, key, keys::modifiers())
+        };
+        if handled {
+            if let Ok(ctx) = pic.ok() {
+                self.sync_document(ctx)?;
+            }
+        }
+        Ok(handled.into())
+    }
+
+    fn OnTestKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        // A Shift press and release with no other key toggles Chinese/English.
+        // The key-up itself is passed on so apps never see Shift stuck down.
+        let vk = wparam.0 as u32;
+        if Self::is_shift(vk) {
+            let toggle = std::mem::take(&mut self.inner.borrow_mut().shift_pending);
+            if toggle {
+                let (composing, chinese) = {
+                    let mut i = self.inner.borrow_mut();
+                    let was = i.session.is_composing();
+                    i.session.toggle_mode();
+                    (was, i.session.is_chinese())
+                };
+                // Windows shows no Chinese/English state for this toggle, so
+                // flash it next to the caret.
+                if let Some(w) = &self.inner.borrow().window {
+                    w.flash(if chinese { "中 Chinese" } else { "英 English" }, caret_rect());
+                }
+                if composing {
+                    if let Ok(ctx) = pic.ok() {
+                        let _ = self.sync_document(ctx);
+                    }
+                }
+            }
+        }
+        Ok(false.into())
+    }
+
+    fn OnKeyUp(&self, _pic: Ref<ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn OnPreservedKey(&self, _pic: Ref<ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
+        Ok(false.into())
+    }
+}
+
+impl ITfCompositionSink_Impl for TextService_Impl {
+    fn OnCompositionTerminated(&self, _ec: u32, _comp: Ref<ITfComposition>) -> Result<()> {
+        // The app ended the composition (clicked elsewhere, etc.).
+        let mut i = self.inner.borrow_mut();
+        i.composition = None;
+        i.session.reset();
+        drop(i);
+        self.hide_candidates();
+        Ok(())
+    }
+}
+
+impl ITfThreadMgrEventSink_Impl for TextService_Impl {
+    fn OnInitDocumentMgr(&self, _pdim: Ref<ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+    fn OnUninitDocumentMgr(&self, _pdim: Ref<ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+    fn OnSetFocus(&self, _focus: Ref<ITfDocumentMgr>, _prev: Ref<ITfDocumentMgr>) -> Result<()> {
+        if self.inner.borrow().composition.is_some() {
+            self.abandon_composition();
+        } else {
+            self.hide_candidates();
+        }
+        Ok(())
+    }
+    fn OnPushContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
+        Ok(())
+    }
+    fn OnPopContext(&self, _pic: Ref<ITfContext>) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
+    fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
+        Ok(AttributeEnum::create())
+    }
+    fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
+        if guid.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        // SAFETY: checked non-null.
+        if unsafe { *guid } == GUID::from_u128(crate::GUID_DISPLAY_ATTRIBUTE_INPUT) {
+            Ok(InputAttribute.into())
+        } else {
+            Err(E_UNEXPECTED.into())
+        }
+    }
+}

@@ -1,0 +1,397 @@
+//! `pinyinctl`: companion tool for the Rust Pinyin IME.
+//!
+//! Everything that needs the network or heavy work runs here rather than inside
+//! the IME (which is loaded into every app): building dictionaries, online phrase
+//! updates and Google Drive sync. The installer schedules `pinyinctl maintain`
+//! to run daily.
+
+use pinyin_core::lexicon::{write_sys_dict, SysDict};
+use pinyin_core::syllable::{format_key, parse_key, split_compact};
+use pinyin_core::update::{install_online_layer, load_sources, parse_source};
+use pinyin_core::userdict::{now_unix, parse_word_list, read_text_any, Op, UserData, UserEntry, UserStore};
+use pinyin_core::{default_dirs, Engine, Key, Modifiers, Session};
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+pinyinctl - Rust Pinyin IME companion
+
+USAGE:
+  pinyinctl info                         Show folders and dictionary sizes
+  pinyinctl try [pinyin...]              Convert pinyin (interactive when no input)
+  pinyinctl add <word> <pinyin>          Add a custom word, e.g. add 张三 zhang'san
+  pinyinctl forget <word> <pinyin>       Remove a learned word or hide a word
+  pinyinctl export <file>                Export your dictionary (UTF-8 TSV)
+  pinyinctl import <file> [--replace]    Import a word list (this IME's TSV, Rime,
+                                         Google/Sogou/QQ text exports)
+  pinyinctl update [--force]             Download new popular phrases (sources.txt)
+  pinyinctl drive sign-in|sign-out       Connect or disconnect Google Drive
+  pinyinctl drive sync                   Two-way sync your dictionary with Drive
+  pinyinctl drive backup                 Upload a dated backup to Drive
+  pinyinctl drive list                   List backups in Drive
+  pinyinctl drive restore [name] [--replace]
+                                         Merge (or replace with) a Drive backup
+  pinyinctl maintain                     Daily job: compact, update weekly, sync
+  pinyinctl schedule install|remove      Add or remove the daily Windows task
+  pinyinctl enable|disable               Add or remove Rust Pinyin in your Windows
+                                         keyboard list (Chinese, Simplified)
+  pinyinctl build-dict <out.pyd> <lists...>
+                                         Build a system dictionary from word lists
+
+Folders: system dictionary in PINYIN_SYS_DIR (default %ProgramFiles%\\RustPinyin\\data),
+user data in PINYIN_USER_DIR (default %APPDATA%\\RustPinyin).
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+type R = Result<(), String>;
+
+fn run(args: &[String]) -> R {
+    let (sys_dir, user_dir) = default_dirs();
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    match a.as_slice() {
+        [] | ["help"] | ["--help"] | ["-h"] => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        ["info"] => info(&sys_dir, &user_dir),
+        ["try", rest @ ..] => try_convert(&sys_dir, &user_dir, rest),
+        ["add", word, py @ ..] if !py.is_empty() => {
+            let mut e = Engine::load(&sys_dir, &user_dir);
+            e.add_custom(word, &py.join(" "))?;
+            e.user.compact().map_err(|e| e.to_string())?;
+            println!("Added {word}");
+            Ok(())
+        }
+        ["forget", word, py @ ..] if !py.is_empty() => {
+            let key = parse_key(&py.join(" ")).or_else(|| split_compact(&py.join(""))).ok_or("invalid pinyin")?;
+            let mut s = UserStore::open(&user_dir);
+            s.record(Op::Delete, word, &key);
+            s.compact().map_err(|e| e.to_string())?;
+            println!("{word} ({}) will no longer be offered", format_key(&key));
+            Ok(())
+        }
+        ["export", file] => {
+            let mut s = UserStore::open(&user_dir);
+            s.compact().map_err(|e| e.to_string())?;
+            std::fs::write(file, s.data().to_tsv()).map_err(|e| e.to_string())?;
+            println!("Exported {} words to {file}", s.data().active().count());
+            Ok(())
+        }
+        ["import", file, flags @ ..] => import(&user_dir, Path::new(file), flags.contains(&"--replace")),
+        ["update", flags @ ..] => update(&sys_dir, &user_dir, flags.contains(&"--force")),
+        ["drive", cmd @ ..] => drive(&user_dir, cmd),
+        ["maintain"] => maintain(&sys_dir, &user_dir),
+        ["schedule", "install"] => schedule(true),
+        ["schedule", "remove"] => schedule(false),
+        ["enable"] => keyboard_list(true),
+        ["disable"] => keyboard_list(false),
+        ["build-dict", out, inputs @ ..] if !inputs.is_empty() => build_dict(Path::new(out), inputs),
+        _ => Err(format!("unknown command. Run `pinyinctl help`.\n\n{USAGE}")),
+    }
+}
+
+fn info(sys_dir: &Path, user_dir: &Path) -> R {
+    println!("System dictionary: {}", sys_dir.join("sys.pyd").display());
+    match SysDict::open(&sys_dir.join("sys.pyd")) {
+        Ok(d) => println!("  {} entries", d.len()),
+        Err(e) => println!("  not loaded: {e}"),
+    }
+    println!("User folder: {}", user_dir.display());
+    let s = UserStore::open(user_dir);
+    let active: Vec<_> = s.data().active().collect();
+    println!(
+        "  {} learned words, {} custom words, {} hidden words",
+        active.iter().filter(|(_, e)| !e.custom).count(),
+        active.iter().filter(|(_, e)| e.custom).count(),
+        s.data().entries.values().filter(|e| e.deleted).count()
+    );
+    match pinyin_core::update::current_online_layer(user_dir).map(|p| SysDict::open(&p)) {
+        Some(Ok(d)) => println!("  online layer: {} new phrases", d.len()),
+        _ => println!("  online layer: none yet (run `pinyinctl update`)"),
+    }
+    println!("  Google Drive: {}", if pinyin_sync::is_signed_in(user_dir) { "signed in" } else { "not signed in" });
+    Ok(())
+}
+
+fn try_convert(sys_dir: &Path, user_dir: &Path, words: &[&str]) -> R {
+    let mut engine = Engine::load(sys_dir, user_dir);
+    if !engine.has_system_dictionary() {
+        eprintln!("warning: no system dictionary at {}", sys_dir.join("sys.pyd").display());
+    }
+    let show = |engine: &Engine, input: &str| {
+        let t = std::time::Instant::now();
+        let c = engine.convert(input);
+        let el = t.elapsed();
+        println!("{}  ({:.1} ms)", c.display, el.as_secs_f64() * 1000.0);
+        for (i, cand) in c.candidates.iter().take(9).enumerate() {
+            let mark = if cand.user { "*" } else { "" };
+            println!("  {}. {}{mark}", i + 1, cand.text);
+        }
+    };
+    if !words.is_empty() {
+        for w in words {
+            show(&engine, w);
+        }
+        return Ok(());
+    }
+    // Interactive: type pinyin then Enter to see candidates; type a digit to
+    // choose (this also teaches the engine, like real typing).
+    println!("Type pinyin and press Enter. Then type 1-9 to choose, or a new input. Ctrl+D to quit.");
+    let mut session = Session::default();
+    let stdin = io::stdin();
+    loop {
+        print!("> ");
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        for ch in line.trim().chars() {
+            let key = if ch == ' ' { Key::Space } else { Key::Char(ch) };
+            session.process(&mut engine, key, Modifiers::default());
+        }
+        if let Some(c) = session.take_commit() {
+            println!("committed: {c}");
+        }
+        if session.is_composing() {
+            println!("{}", session.preedit());
+            for (i, c) in session.page_view().items.iter().enumerate() {
+                println!("  {}. {}{}", i + 1, c.text, if c.user { "*" } else { "" });
+            }
+        }
+    }
+    engine.user.compact().map_err(|e| e.to_string())
+}
+
+fn import(user_dir: &Path, file: &Path, replace: bool) -> R {
+    let text = read_text_any(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let words = parse_word_list(&text);
+    if words.is_empty() {
+        return Err("no words with pinyin found in that file".into());
+    }
+    let mut s = UserStore::open(user_dir);
+    s.compact().map_err(|e| e.to_string())?;
+    // Our own TSV keeps flags and timestamps; other formats become learned words.
+    let ours = text.trim_start_matches('\u{feff}').starts_with("# rust-pinyin userdict");
+    let mut incoming = if ours { UserData::from_tsv(&text) } else { UserData::default() };
+    if !ours {
+        let now = now_unix();
+        for (w, k, c) in &words {
+            incoming
+                .entries
+                .insert((k.clone(), w.clone()), UserEntry { count: (*c).clamp(1, 50), last_used: now, custom: false, deleted: false });
+        }
+    }
+    let n = incoming.active().count();
+    let merged = if replace { incoming } else { s.data().merge(&incoming) };
+    s.replace_all(merged).map_err(|e| e.to_string())?;
+    println!("Imported {n} words{}", if replace { " (replaced your dictionary)" } else { "" });
+    Ok(())
+}
+
+fn download(url: &str) -> Result<Vec<u8>, String> {
+    let mut r = ureq::get(url)
+        .header("User-Agent", "rust-pinyin-ime/0.1")
+        .call()
+        .map_err(|e| format!("{url}: {e}"))?;
+    r.body_mut().with_config().limit(300 * 1024 * 1024).read_to_vec().map_err(|e| format!("{url}: {e}"))
+}
+
+fn update(sys_dir: &Path, user_dir: &Path, force: bool) -> R {
+    let stamp = user_dir.join("last_update.txt");
+    let last: u64 = std::fs::read_to_string(&stamp).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    if !force && now_unix().saturating_sub(last) < 6 * 86400 {
+        println!("Phrases were updated less than a week ago; use --force to update now.");
+        return Ok(());
+    }
+    let sources = load_sources(user_dir);
+    if sources.is_empty() {
+        return Err(format!("no sources enabled in {}", user_dir.join(pinyin_core::update::SOURCES_FILE).display()));
+    }
+    let mut all = Vec::new();
+    let mut failures = 0;
+    for s in &sources {
+        print!("Downloading {} ... ", s.url);
+        io::stdout().flush().ok();
+        match download(&s.url).and_then(|b| parse_source(s.format, &b).map_err(|e| e.to_string())) {
+            Ok(words) => {
+                println!("{} words", words.len());
+                all.extend(words);
+            }
+            Err(e) => {
+                println!("failed: {e}");
+                failures += 1;
+            }
+        }
+    }
+    if all.is_empty() {
+        return Err("no source could be downloaded; your current phrases are unchanged".into());
+    }
+    let sys = SysDict::open(&sys_dir.join("sys.pyd")).ok();
+    let n = install_online_layer(user_dir, sys.as_ref(), all).map_err(|e| e.to_string())?;
+    std::fs::write(&stamp, now_unix().to_string()).ok();
+    println!("Installed {n} phrases that the built-in dictionary did not have.");
+    if failures > 0 {
+        println!("{failures} source(s) failed; they will be retried next time.");
+    }
+    Ok(())
+}
+
+fn open_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        // "start" treats the first quoted argument as a window title.
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn drive(user_dir: &Path, cmd: &[&str]) -> R {
+    match cmd {
+        ["sign-in"] => {
+            pinyin_sync::sign_in(user_dir, &open_browser)?;
+            println!("Signed in. Run `pinyinctl drive sync` to sync now; the daily task will keep it in sync.");
+            Ok(())
+        }
+        ["sign-out"] => {
+            pinyin_sync::sign_out(user_dir);
+            println!("Signed out of Google Drive.");
+            Ok(())
+        }
+        ["sync"] => {
+            let mut s = UserStore::open(user_dir);
+            let (l, r, m) = pinyin_sync::sync(user_dir, &mut s)?;
+            println!("Synced: {l} local + {r} in Drive -> {m} words");
+            Ok(())
+        }
+        ["backup"] => {
+            let mut s = UserStore::open(user_dir);
+            let name = pinyin_sync::backup(user_dir, &mut s)?;
+            println!("Uploaded {name} to the RustPinyin folder in Google Drive");
+            Ok(())
+        }
+        ["list"] => {
+            let d = pinyin_sync::Drive::connect(user_dir)?;
+            for f in d.list()? {
+                println!("{}  {}  {} bytes", f.modified, f.name, f.size);
+            }
+            Ok(())
+        }
+        ["restore", rest @ ..] => {
+            let replace = rest.contains(&"--replace");
+            let name = rest.iter().find(|a| !a.starts_with("--")).copied();
+            let mut s = UserStore::open(user_dir);
+            let used = pinyin_sync::restore(user_dir, &mut s, name, replace)?;
+            println!("Restored from {used}");
+            Ok(())
+        }
+        _ => Err("usage: pinyinctl drive sign-in|sign-out|sync|backup|list|restore [name] [--replace]".into()),
+    }
+}
+
+fn maintain(sys_dir: &Path, user_dir: &Path) -> R {
+    let mut s = UserStore::open(user_dir);
+    s.compact().map_err(|e| e.to_string())?;
+    if let Err(e) = update(sys_dir, user_dir, false) {
+        eprintln!("update: {e}");
+    }
+    if pinyin_sync::is_signed_in(user_dir) {
+        match pinyin_sync::sync(user_dir, &mut s) {
+            Ok((_, _, m)) => println!("Google Drive sync: {m} words"),
+            Err(e) => eprintln!("Google Drive sync: {e}"),
+        }
+    }
+    Ok(())
+}
+
+fn schedule(install: bool) -> R {
+    if !cfg!(windows) {
+        return Err("scheduling is only available on Windows; use cron to run `pinyinctl maintain` daily".into());
+    }
+    let exe: PathBuf = std::env::current_exe().map_err(|e| e.to_string())?;
+    let status = if install {
+        std::process::Command::new("schtasks")
+            .args(["/Create", "/F", "/SC", "DAILY", "/ST", "12:30", "/TN", "RustPinyin Maintain", "/TR"])
+            .arg(format!("\"{}\" maintain", exe.display()))
+            .status()
+    } else {
+        std::process::Command::new("schtasks").args(["/Delete", "/F", "/TN", "RustPinyin Maintain"]).status()
+    };
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("schtasks failed ({s})")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn build_dict(out: &Path, inputs: &[&str]) -> R {
+    let mut items = Vec::new();
+    for f in inputs {
+        let text = read_text_any(Path::new(f)).map_err(|e| format!("{f}: {e}"))?;
+        let words = parse_word_list(&text);
+        println!("{f}: {} words", words.len());
+        items.extend(words.into_iter().map(|(w, k, c)| (w, k, c as f64)));
+    }
+    let tmp = out.with_extension("pyd.tmp");
+    let mut w = io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
+    let n = write_sys_dict(items, &mut w).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())?;
+    drop(w);
+    std::fs::rename(&tmp, out).map_err(|e| e.to_string())?;
+    // Check that it loads.
+    SysDict::open(out).map_err(|e| format!("built file does not load: {e}"))?;
+    println!("Wrote {n} entries to {}", out.display());
+    Ok(())
+}
+
+/// Adds or removes the input method in the current user's keyboard list using
+/// `InstallLayoutOrTip` from input.dll (what Settings does).
+fn keyboard_list(add: bool) -> R {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        // Must match pinyin-tsf's CLSID_TEXT_SERVICE and GUID_PROFILE.
+        const TIP: &str = "0804:{A03817CF-C24D-4E79-8CDB-80CC5CD3A841}{76C76085-447B-4F2C-808E-5A07D17343DB}";
+        let lib: Vec<u16> = "input.dll\0".encode_utf16().collect();
+        let arg: Vec<u16> = TIP.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let h = LoadLibraryW(lib.as_ptr());
+            if h.is_null() {
+                return Err("input.dll not found".into());
+            }
+            let Some(f) = GetProcAddress(h, c"InstallLayoutOrTip".as_ptr().cast()) else {
+                return Err("InstallLayoutOrTip not found".into());
+            };
+            let f: unsafe extern "system" fn(*const u16, u32) -> i32 = std::mem::transmute(f);
+            const ILOT_UNINSTALL: u32 = 0x1;
+            if f(arg.as_ptr(), if add { 0 } else { ILOT_UNINSTALL }) == 0 {
+                return Err("Windows refused to change the keyboard list".into());
+            }
+        }
+        println!("{}", if add { "Rust Pinyin added to your keyboards (Win+Space to switch)." } else { "Rust Pinyin removed from your keyboards." });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = add;
+        Err("only available on Windows".into())
+    }
+}
