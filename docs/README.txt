@@ -79,7 +79,7 @@ YOUR DICTIONARY: EXPORT, IMPORT, GOOGLE DRIVE
    2. In Settings, click Google Drive > Set up… and choose your Google Drive
       folder (e.g. G:\My Drive). (Or: pinyinctl drive folder auto)
   Your words are kept in My Drive\RustPinyin\userdict.tsv and merged with every
-  PC that uses the same folder, daily or with Sync now. Any folder works:
+  PC that uses the same folder: at sign-in, every 2 hours, or with Sync now. Any folder works:
       pinyinctl drive folder "D:\Dropbox\RustPinyin"      pinyinctl drive folder off
 
   Google Drive sync without Drive for desktop (one-time setup, about 5 minutes):
@@ -94,7 +94,7 @@ YOUR DICTIONARY: EXPORT, IMPORT, GOOGLE DRIVE
       (or save it as %APPDATA%\RustPinyin\google_client.json and run
       pinyinctl drive sign-in).
   Then:
-      pinyinctl drive sync          two-way sync now (also runs daily; both ways)
+      pinyinctl drive sync          two-way sync now (also runs every 2 hours)
       pinyinctl drive backup        save a dated backup
       pinyinctl drive list          list backups
       pinyinctl drive restore       merge the newest backup back in
@@ -102,7 +102,7 @@ YOUR DICTIONARY: EXPORT, IMPORT, GOOGLE DRIVE
   files it created there. Your sign-in is stored encrypted for your Windows user.
 
 NEW POPULAR PHRASES FROM THE INTERNET
-  A daily task (pinyinctl maintain) downloads new popular words once a week from
+  A scheduled task (pinyinctl maintain, at sign-in and every 2 hours) downloads new popular words once a week from
   the sources in %APPDATA%\RustPinyin\sources.txt and adds the ones the built-in
   dictionary lacks. Run it now with:  pinyinctl update --force
   You can also drop any word list (.txt/.tsv/.dict.yaml) into

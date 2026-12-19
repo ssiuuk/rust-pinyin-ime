@@ -5,7 +5,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.3.3"
+  !define VERSION "0.3.4"
 !endif
 !ifndef DIST
   !define DIST "..\dist"
@@ -94,7 +94,7 @@ Section "Install"
   !insertmacro ReplaceInUse "${DIST}\x86\rustpinyin.dll" "$INSTDIR\x86\rustpinyin.dll"
   !insertmacro ReplaceInUse "${DIST}\data\sys.pyd" "$INSTDIR\data\sys.pyd"
   !insertmacro ReplaceInUse "${DIST}\data\s2t.txt" "$INSTDIR\data\s2t.txt"
-  ; The settings window or the daily job may be running too.
+  ; The settings window or the scheduled job may be running too.
   !insertmacro ReplaceInUse "${DIST}\pinyinctl.exe" "$INSTDIR\pinyinctl.exe"
   !insertmacro ReplaceInUse "${DIST}\RustPinyinSettings.exe" "$INSTDIR\RustPinyinSettings.exe"
   File "${DIST}\README.txt"
@@ -119,7 +119,7 @@ Section "Install"
   nsExec::Exec 'icacls "$APPDATA\RustPinyin" /grant *S-1-15-2-1:(OI)(CI)M *S-1-15-2-2:(OI)(CI)M /T /Q'
   nsExec::Exec 'icacls "$INSTDIR" /grant *S-1-15-2-1:(OI)(CI)RX *S-1-15-2-2:(OI)(CI)RX /T /Q'
 
-  ; Add to the keyboard list and schedule the daily update/sync job.
+  ; Add to the keyboard list and schedule the update/sync job (sign-in and every 2 hours).
   nsExec::Exec '"$INSTDIR\pinyinctl.exe" enable'
   nsExec::Exec '"$INSTDIR\pinyinctl.exe" schedule install'
 

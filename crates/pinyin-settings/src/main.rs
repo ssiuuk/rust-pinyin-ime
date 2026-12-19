@@ -99,6 +99,11 @@ mod win {
     }
 
     pub fn run() {
+        // Run by the scheduled task: do the maintenance without any window.
+        if std::env::args().nth(1).as_deref() == Some("--maintain") {
+            let _ = std::process::Command::new(pinyinctl()).arg("maintain").creation_flags(CREATE_NO_WINDOW).status();
+            return;
+        }
         let startup_action = std::env::args().nth(1).and_then(|a| match a.as_str() {
             "--import" => Some(ID_IMPORT),
             "--export" => Some(ID_EXPORT),
@@ -328,7 +333,7 @@ mod win {
         let last = std::fs::read_to_string(dir.join("last_sync.txt")).ok().and_then(|s| s.trim().parse::<u64>().ok());
         let folder = pinyin_core::drive_folder::sync_folder(&dir);
         let when = match last {
-            Some(t) => format!("Last sync {} UTC. Syncs daily.", pretty_time(t)),
+            Some(t) => format!("Last sync {} UTC. Syncs every 2 hours.", pretty_time(t)),
             None => "Not synced yet.".to_string(),
         };
         if let Some(f) = folder {
@@ -338,7 +343,7 @@ mod win {
         let text = match (has_client, signed_in) {
             (false, _) | (true, false) => "未設定 Not set up. Click Set up… and choose your Google Drive folder.".to_string(),
             (true, true) => match last {
-                Some(t) => format!("已連線 Connected. Last sync {} UTC. Syncs daily.", pretty_time(t)),
+                Some(t) => format!("已連線 Connected. Last sync {} UTC. Syncs every 2 hours.", pretty_time(t)),
                 None => "已連線 Connected. Not synced yet.".to_string(),
             },
         };

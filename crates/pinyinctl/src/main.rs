@@ -3,7 +3,7 @@
 //! Everything that needs the network or heavy work runs here rather than inside
 //! the IME (which is loaded into every app): building dictionaries, online phrase
 //! updates and Google Drive sync. The installer schedules `pinyinctl maintain`
-//! to run daily.
+//! to run regularly.
 
 use pinyin_core::lexicon::{write_sys_dict, SysDict};
 use pinyin_core::syllable::{format_key, parse_key, split_compact};
@@ -35,8 +35,8 @@ USAGE:
   pinyinctl drive list                   List backups in Drive
   pinyinctl drive restore [name] [--replace]
                                          Merge (or replace with) a Drive backup
-  pinyinctl maintain                     Daily job: compact, update weekly, sync
-  pinyinctl schedule install|remove      Add or remove the daily Windows task
+  pinyinctl maintain                     Scheduled job: compact, update weekly, sync
+  pinyinctl schedule install|remove      Add or remove the scheduled task (sign-in + every 2 h)
   pinyinctl enable [simplified]          Add Rust Pinyin to your Windows keyboards
                                          (under Chinese Traditional; or Simplified PRC)
   pinyinctl disable                      Remove it from your keyboards
@@ -321,7 +321,7 @@ fn drive(user_dir: &Path, cmd: &[&str]) -> R {
     match cmd {
         ["sign-in"] => {
             pinyin_sync::sign_in(user_dir, &open_browser)?;
-            println!("Signed in. Run `pinyinctl drive sync` to sync now; the daily task will keep it in sync.");
+            println!("Signed in. Run `pinyinctl drive sync` to sync now; the scheduled task keeps it in sync every 2 hours.");
             Ok(())
         }
         ["sign-out"] => {
@@ -414,21 +414,80 @@ fn maintain(sys_dir: &Path, user_dir: &Path) -> R {
     Ok(())
 }
 
+/// Windows scheduled task that runs `maintain` (compact, weekly phrase update,
+/// Google Drive sync): at sign-in and every 2 hours, catching up after the PC
+/// was off or asleep. It runs through RustPinyinSettings.exe --maintain so no
+/// console window flashes up.
 fn schedule(install: bool) -> R {
     if !cfg!(windows) {
-        return Err("scheduling is only available on Windows; use cron to run `pinyinctl maintain` daily".into());
+        return Err("scheduling is only available on Windows; use cron to run `pinyinctl maintain` regularly".into());
+    }
+    const NAME: &str = "RustPinyin Maintain";
+    if !install {
+        let s = std::process::Command::new("schtasks").args(["/Delete", "/F", "/TN", NAME]).status().map_err(|e| e.to_string())?;
+        return if s.success() { Ok(()) } else { Err(format!("schtasks failed ({s})")) };
     }
     let exe: PathBuf = std::env::current_exe().map_err(|e| e.to_string())?;
-    let status = if install {
-        std::process::Command::new("schtasks")
-            .args(["/Create", "/F", "/SC", "DAILY", "/ST", "12:30", "/TN", "RustPinyin Maintain", "/TR"])
-            .arg(format!("\"{}\" maintain", exe.display()))
-            .status()
+    let gui = exe.with_file_name("RustPinyinSettings.exe");
+    let (command, args) = if gui.exists() {
+        (gui.display().to_string(), "--maintain".to_string())
     } else {
-        std::process::Command::new("schtasks").args(["/Delete", "/F", "/TN", "RustPinyin Maintain"]).status()
+        (exe.display().to_string(), "maintain".to_string())
     };
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+        (_, Ok(u)) => u,
+        _ => return Err("cannot tell the current user".into()),
+    };
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Rust Pinyin: sync your dictionary with Google Drive and update popular phrases.</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT2M</Delay></LogonTrigger>
+    <TimeTrigger>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <Repetition><Interval>PT2H</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{}</Command><Arguments>{}</Arguments></Exec>
+  </Actions>
+</Task>
+"#,
+        esc(&command),
+        esc(&args),
+        user = esc(&user)
+    );
+    // schtasks wants the XML file in UTF-16 with a byte order mark.
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let file = std::env::temp_dir().join(format!("rustpinyin-task-{}.xml", std::process::id()));
+    std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
+    let status = std::process::Command::new("schtasks").args(["/Create", "/F", "/TN", NAME, "/XML"]).arg(&file).status();
+    let _ = std::fs::remove_file(&file);
     match status {
-        Ok(s) if s.success() => Ok(()),
+        Ok(s) if s.success() => {
+            println!("Scheduled: sync and updates at sign-in and every 2 hours.");
+            Ok(())
+        }
         Ok(s) => Err(format!("schtasks failed ({s})")),
         Err(e) => Err(e.to_string()),
     }
