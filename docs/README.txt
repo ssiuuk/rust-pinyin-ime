@@ -32,6 +32,13 @@ SWITCHING
                          or nothing instead.
   Ctrl+Shift+F           Traditional / Simplified
   Ctrl+.                 Chinese / English punctuation
+  Ctrl+Shift+K           punctuation keyboard: click a symbol, or press the key
+                         shown on it (1 = ，  Q = 「  A = “ ...). Esc closes it.
+                         Also in the taskbar menu.
+
+  If tapping Shift doesn't switch in some app, create an empty file named
+  keylog.txt in %APPDATA%\RustPinyin, reopen the app, tap Shift a few times and
+  send that file: it records which keys the app passes to the input method.
 
 TYPING
   Type pinyin            nihaoshijie  -> 你好世界   (whole sentences are formed)

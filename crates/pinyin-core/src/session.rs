@@ -227,6 +227,20 @@ impl Session {
         !self.raw.is_empty()
     }
 
+    /// Types `text` (e.g. from the punctuation keyboard): any composition is
+    /// committed first, as if Space had been pressed.
+    pub fn insert_text(&mut self, engine: &mut Engine, text: &str) {
+        if self.is_composing() {
+            self.commit_best(engine);
+            if self.is_composing() {
+                let rest = self.raw[self.consumed..].to_string();
+                self.commit.push_str(&rest);
+                self.reset();
+            }
+        }
+        self.commit.push_str(text);
+    }
+
     /// Text to insert into the document, taken once.
     pub fn take_commit(&mut self) -> Option<String> {
         if self.commit.is_empty() {

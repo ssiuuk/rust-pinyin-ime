@@ -36,20 +36,20 @@ pub struct CandidateWindow {
     state: Box<RefCell<State>>,
 }
 
-struct Theme {
-    bg: COLORREF,
-    text: COLORREF,
-    dim: COLORREF,
-    hl_bg: COLORREF,
-    hl_text: COLORREF,
-    border: COLORREF,
+pub(crate) struct Theme {
+    pub bg: COLORREF,
+    pub text: COLORREF,
+    pub dim: COLORREF,
+    pub hl_bg: COLORREF,
+    pub hl_text: COLORREF,
+    pub border: COLORREF,
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
 
-fn theme() -> Theme {
+pub(crate) fn theme() -> Theme {
     let mut light: u32 = 1;
     let mut size = 4u32;
     // SAFETY: valid out buffers for a REG_DWORD.

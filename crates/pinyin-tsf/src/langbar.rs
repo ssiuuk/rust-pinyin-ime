@@ -22,6 +22,7 @@ pub mod cmd {
     pub const SCRIPT_HK: u32 = 12;
     pub const SCRIPT_SIMP: u32 = 13;
     pub const PUNCT: u32 = 20;
+    pub const PUNCT_PAD: u32 = 21;
     pub const SETTINGS: u32 = 30;
     pub const IMPORT: u32 = 31;
     pub const EXPORT: u32 = 32;
@@ -53,6 +54,7 @@ pub fn menu_entries(s: ModeState) -> Vec<MenuEntry> {
         Item { id: cmd::SCRIPT_SIMP, label: "简体中文  Simplified", checked: s.script == Script::Simplified, radio: true },
         Separator,
         Item { id: cmd::PUNCT, label: "中文標點  Chinese punctuation\tCtrl+.", checked: s.full_width_punct, radio: false },
+        Item { id: cmd::PUNCT_PAD, label: "標點符號鍵盤  Punctuation keyboard\tCtrl+Shift+K", checked: false, radio: false },
         Separator,
         Item { id: cmd::IMPORT, label: "匯入詞庫…  Import dictionary…", checked: false, radio: false },
         Item { id: cmd::EXPORT, label: "匯出詞庫…  Export dictionary…", checked: false, radio: false },

@@ -6,6 +6,7 @@ use crate::display::{AttributeEnum, InputAttribute};
 use crate::edit::EditSession;
 use crate::keys;
 use crate::langbar::{cmd, track_menu, ButtonEvent, ModeButton, ModeState};
+use crate::punctpad::PunctPad;
 use pinyin_core::{default_dirs, Engine, Script, Session, Settings, SwitchKey};
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
@@ -34,7 +35,7 @@ fn engine() -> MutexGuard<'static, Engine> {
 }
 
 /// Which modifier tap is in progress (pressed with no other key yet).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tap {
     None,
     LeftShift,
@@ -49,6 +50,7 @@ struct Inner {
     composition: Option<ITfComposition>,
     session: Session,
     window: Option<CandidateWindow>,
+    pad: Option<PunctPad>,
     button: Option<ComObject<ModeButton>>,
     tap: Tap,
     attr_atom: Option<u32>,
@@ -73,6 +75,7 @@ impl TextService {
                 composition: None,
                 session: Session::new(Settings::load(&user_dir)),
                 window: None,
+                pad: None,
                 button: None,
                 tap: Tap::None,
                 attr_atom: None,
@@ -86,6 +89,23 @@ impl TextService {
 impl Drop for TextService {
     fn drop(&mut self) {
         crate::dll::REFS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Key diagnostics: written to %APPDATA%\\RustPinyin\\keylog.txt only when
+/// that file already exists (create an empty one to turn it on).
+fn keylog(msg: &str) {
+    use std::io::Write;
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        let p = default_dirs().1.join("keylog.txt");
+        p.exists().then_some(p)
+    });
+    if let Some(p) = path {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(p) {
+            let pid = std::process::id();
+            let _ = writeln!(f, "{pid} {msg}");
+        }
     }
 }
 
@@ -369,6 +389,7 @@ impl TextService_Impl {
                 let on = self.inner.borrow().session.settings.full_width_punct;
                 self.flash(if on { "，。 中文標點" } else { ",. English punctuation" });
             }
+            cmd::PUNCT_PAD => self.toggle_pad(),
             cmd::SETTINGS => launch_settings(None),
             cmd::IMPORT => launch_settings(Some("--import")),
             cmd::EXPORT => launch_settings(Some("--export")),
@@ -380,6 +401,56 @@ impl TextService_Impl {
                 let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
             }
             _ => {}
+        }
+    }
+
+    /// Opens or closes the punctuation keyboard.
+    fn toggle_pad(&self) {
+        let visible = self.inner.borrow().pad.as_ref().is_some_and(|p| p.is_visible());
+        if visible {
+            if let Some(p) = &self.inner.borrow().pad {
+                p.hide();
+            }
+            return;
+        }
+        if self.inner.borrow().pad.is_none() {
+            let pad = PunctPad::new();
+            if let Some(p) = &pad {
+                // The pad holds a reference back to us; dropped in deactivate().
+                let this = self.this();
+                p.set_on_pick(Some(Box::new(move |sym| {
+                    if let Some(sym) = sym {
+                        this.insert_text(None, sym);
+                    }
+                })));
+            }
+            self.inner.borrow_mut().pad = pad;
+        }
+        if let Some(p) = &self.inner.borrow().pad {
+            p.show(caret_rect());
+        }
+    }
+
+    fn pad_open(&self) -> bool {
+        self.inner.borrow().pad.as_ref().is_some_and(|p| p.is_visible())
+    }
+
+    /// The context that has the keyboard focus in this thread.
+    fn focused_context(&self) -> Option<ITfContext> {
+        let tm = self.inner.borrow().thread_mgr.clone()?;
+        unsafe { tm.GetFocus().ok()?.GetTop().ok() }
+    }
+
+    /// Types text into the document (committing any composition first).
+    fn insert_text(&self, ctx: Option<&ITfContext>, text: &str) {
+        {
+            let mut i = self.inner.borrow_mut();
+            let mut e = engine();
+            i.session.insert_text(&mut e, text);
+        }
+        let ctx = ctx.cloned().or_else(|| self.composition_context()).or_else(|| self.focused_context());
+        if let Some(ctx) = ctx {
+            let _ = self.sync_document(&ctx);
         }
     }
 
@@ -485,10 +556,14 @@ impl TextService_Impl {
 
     fn deactivate(&self) -> Result<()> {
         self.abandon_composition();
-        let (tm, tid, cookie, window, button) = {
+        let (tm, tid, cookie, window, button, pad) = {
             let mut i = self.inner.borrow_mut();
-            (i.thread_mgr.take(), i.client_id, i.thread_mgr_cookie.take(), i.window.take(), i.button.take())
+            (i.thread_mgr.take(), i.client_id, i.thread_mgr_cookie.take(), i.window.take(), i.button.take(), i.pad.take())
         };
+        if let Some(p) = pad {
+            p.set_on_pick(None);
+            drop(p);
+        }
         if let Some(w) = window {
             w.set_on_click(None);
             drop(w);
@@ -556,6 +631,8 @@ impl TextService_Impl {
         }
         if m.shift && vk == b'F' as u32 {
             Some(cmd::SCRIPT_TRAD) // toggled in OnKeyDown
+        } else if m.shift && vk == b'K' as u32 {
+            Some(cmd::PUNCT_PAD)
         } else if !m.shift && vk == VK_OEM_PERIOD.0 as u32 {
             Some(cmd::PUNCT)
         } else {
@@ -563,19 +640,63 @@ impl TextService_Impl {
         }
     }
 
+    /// Is the key of this tap still held down?
+    fn tap_key_down(tap: Tap) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+        let vk = match tap {
+            Tap::LeftShift => VK_LSHIFT,
+            Tap::RightShift => VK_RSHIFT,
+            Tap::Ctrl => VK_CONTROL,
+            Tap::None => return false,
+        };
+        unsafe { GetKeyState(vk.0 as i32) < 0 }
+    }
+
+    /// A modifier key went up: if it was tapped alone and it is the switch
+    /// key, toggle Chinese/English. TSF may deliver a key-up to OnTestKeyUp,
+    /// OnKeyUp or both, so this runs from both and acts once.
+    fn modifier_up(&self, ctx: Option<&ITfContext>, wparam: WPARAM, lparam: LPARAM) {
+        let vk = wparam.0 as u32;
+        let tap = Self::tap_for(vk, lparam.0);
+        if tap == Tap::None {
+            return;
+        }
+        let (pending, key) = {
+            let mut i = self.inner.borrow_mut();
+            let p = std::mem::replace(&mut i.tap, Tap::None);
+            (p, i.session.settings.switch_key)
+        };
+        keylog(&format!("up vk={vk:#x} tap={tap:?} pending={pending:?} switch={key:?}"));
+        if pending == tap && Self::tap_matches(tap, key) {
+            self.toggle_mode(ctx);
+        }
+    }
+
     fn test_key(&self, wparam: WPARAM, lparam: LPARAM) -> bool {
         let vk = wparam.0 as u32;
-        let mut i = self.inner.borrow_mut();
         let tap = Self::tap_for(vk, lparam.0);
         if tap != Tap::None {
+            let mut i = self.inner.borrow_mut();
             // A modifier going down: a tap if released before any other key.
             // (Key repeat sends more downs of the same key; keep the tap.)
             if i.tap != tap {
                 i.tap = if i.tap == Tap::None { tap } else { Tap::None };
             }
+            keylog(&format!("down vk={vk:#x} tap={:?}", i.tap));
             return false;
         }
-        i.tap = Tap::None;
+        // Some apps never pass the modifier's key-up to input methods. If a tap
+        // is still pending but its key is no longer held, it was a tap: switch
+        // now, before this key is typed.
+        let (pending, key) = {
+            let mut i = self.inner.borrow_mut();
+            (std::mem::replace(&mut i.tap, Tap::None), i.session.settings.switch_key)
+        };
+        if pending != Tap::None && !Self::tap_key_down(pending) && Self::tap_matches(pending, key) {
+            keylog(&format!("late tap {pending:?} before vk={vk:#x}"));
+            self.toggle_mode(None);
+        }
+        let i = self.inner.borrow_mut();
         if vk == VK_CAPITAL.0 as u32 && i.session.settings.switch_key == SwitchKey::CapsLock {
             return true;
         }
@@ -583,9 +704,34 @@ impl TextService_Impl {
             return true;
         }
         let caps_ignored = i.session.settings.switch_key == SwitchKey::CapsLock;
-        match keys::translate(vk, lparam.0, caps_ignored) {
+        let key = keys::translate(vk, lparam.0, caps_ignored);
+        drop(i);
+        if let Some(k) = key {
+            if self.pad_key(k).is_some() {
+                return true;
+            }
+        }
+        let i = self.inner.borrow();
+        match key {
             Some(k) => i.session.wants(k, keys::modifiers()),
             None => false,
+        }
+    }
+
+    /// What a key does while the punctuation keyboard is open (and nothing is
+    /// being composed): Some(Some(symbol)) types it, Some(None) closes the pad.
+    fn pad_key(&self, k: pinyin_core::Key) -> Option<Option<&'static str>> {
+        if !self.pad_open() || self.inner.borrow().session.is_composing() {
+            return None;
+        }
+        let m = keys::modifiers();
+        if m.ctrl || m.alt {
+            return None;
+        }
+        match k {
+            pinyin_core::Key::Escape => Some(None),
+            pinyin_core::Key::Char(c) => crate::punctpad::symbol_for(c).map(Some),
+            _ => None,
         }
     }
 }
@@ -611,6 +757,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnSetFocus(&self, foreground: BOOL) -> Result<()> {
         if !foreground.as_bool() {
             self.hide_candidates();
+            if let Some(p) = &self.inner.borrow().pad {
+                p.hide();
+            }
         } else {
             engine().refresh();
             self.reload_settings_if_changed();
@@ -647,6 +796,19 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         }
         let caps_ignored = self.inner.borrow().session.settings.switch_key == SwitchKey::CapsLock;
         let Some(key) = keys::translate(vk, lparam.0, caps_ignored) else { return Ok(false.into()) };
+        match self.pad_key(key) {
+            Some(Some(sym)) => {
+                self.insert_text(pic.ok().ok(), sym);
+                return Ok(true.into());
+            }
+            Some(None) => {
+                if let Some(p) = &self.inner.borrow().pad {
+                    p.hide();
+                }
+                return Ok(true.into());
+            }
+            None => {}
+        }
         let handled = {
             let mut i = self.inner.borrow_mut();
             let mut e = engine();
@@ -663,22 +825,12 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnTestKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         // Tapping the switch key alone toggles Chinese/English. The key-up itself
         // is passed on so apps never see the modifier stuck down.
-        let vk = wparam.0 as u32;
-        let tap = Self::tap_for(vk, lparam.0);
-        if tap != Tap::None {
-            let (pending, key) = {
-                let mut i = self.inner.borrow_mut();
-                let p = std::mem::replace(&mut i.tap, Tap::None);
-                (p, i.session.settings.switch_key)
-            };
-            if pending == tap && Self::tap_matches(tap, key) {
-                self.toggle_mode(pic.ok().ok());
-            }
-        }
+        self.modifier_up(pic.ok().ok(), wparam, lparam);
         Ok(false.into())
     }
 
-    fn OnKeyUp(&self, _pic: Ref<ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+    fn OnKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        self.modifier_up(pic.ok().ok(), wparam, lparam);
         Ok(false.into())
     }
 

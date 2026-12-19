@@ -24,6 +24,8 @@ mod keys;
 #[cfg(windows)]
 mod langbar;
 #[cfg(windows)]
+mod punctpad;
+#[cfg(windows)]
 mod register;
 #[cfg(windows)]
 mod service;
