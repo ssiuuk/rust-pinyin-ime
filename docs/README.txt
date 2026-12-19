@@ -13,6 +13,12 @@ GETTING STARTED
       "C:\Program Files\RustPinyin\pinyinctl.exe" enable simplified
   (The output script is a setting, so either entry types Traditional or Simplified.)
 
+UPGRADING
+  Run the new installer over the old one; no restart is needed and your words
+  are kept. Apps that were open keep using the previous version until you
+  close and reopen them (the taskbar and Start menu: sign out and in, or
+  restart Explorer). Leftover old files are removed by the next upgrade.
+
 MENU AND SETTINGS
   The taskbar shows 繁 (Traditional), 简 (Simplified) or 英 (English) next to the
   language indicator. Click it to switch Chinese/English; right-click it for the

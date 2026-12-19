@@ -5,7 +5,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.3.0"
+  !define VERSION "0.3.1"
 !endif
 !ifndef DIST
   !define DIST "..\dist"
@@ -24,7 +24,7 @@ ManifestSupportedOS all
 
 !define MUI_ICON "..\assets\rustpinyin.ico"
 !define MUI_UNICON "..\assets\rustpinyin.ico"
-!define MUI_FINISHPAGE_TEXT "Rust Pinyin is installed and added to your keyboards (Chinese, Traditional).$\r$\n$\r$\nPress Win+Space to switch to it. Tap Shift to switch Chinese/English. Ctrl+Shift+F switches Traditional/Simplified.$\r$\n$\r$\nRight-click the 繁 icon in the taskbar for the menu, or open Rust Pinyin Settings from the Start menu."
+!define MUI_FINISHPAGE_TEXT "Rust Pinyin is installed and added to your keyboards (Chinese, Traditional).$\r$\n$\r$\nPress Win+Space to switch to it. Tap Shift to switch Chinese/English. Ctrl+Shift+F switches Traditional/Simplified.$\r$\n$\r$\nRight-click the 繁 icon in the taskbar for the menu, or open Rust Pinyin Settings from the Start menu.$\r$\n$\r$\nNo restart needed. Apps that were already open use the new version once you reopen them."
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\README.txt"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${DIST}\LICENSE.txt"
@@ -44,13 +44,32 @@ SetFont /LANG=${LANG_SIMPCHINESE} "Microsoft YaHei UI" 9
 
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustPinyin"
 
-; Files in use by running apps cannot be overwritten, but can be renamed.
+; Upgrading without a restart: the text service DLL is loaded into every running
+; app that takes text input, and Windows won't let a loaded file be overwritten
+; or deleted, but it can be renamed. So the old file is renamed out of the way
+; (a unique name, so several upgrades in a row work), the new one is written,
+; and apps pick it up the next time they start. Old copies are deleted by the
+; next install once nothing uses them. No restart is scheduled.
 !macro ReplaceInUse SRC DEST
-  IfFileExists "${DEST}" 0 +4
-    Delete "${DEST}.old"
-    Rename "${DEST}" "${DEST}.old"
-    Delete /REBOOTOK "${DEST}.old"
+  Delete "${DEST}"
+  IfFileExists "${DEST}" 0 +3
+    System::Call 'kernel32::GetTickCount()i.r9'
+    Rename "${DEST}" "${DEST}.old-$9"
   File "/oname=${DEST}" "${SRC}"
+!macroend
+
+; Deletes old copies left by earlier upgrades, skipping any still in use.
+!macro DeleteOldCopies DIR
+  Push $0
+  Push $1
+  FindFirst $0 $1 "${DIR}\*.old*"
+  ${DoWhile} $1 != ""
+    Delete "${DIR}\$1"
+    FindNext $0 $1
+  ${Loop}
+  FindClose $0
+  Pop $1
+  Pop $0
 !macroend
 
 Function .onInit
@@ -67,14 +86,17 @@ Section "Install"
   CreateDirectory "$INSTDIR\x86"
   CreateDirectory "$INSTDIR\data"
   SetOutPath "$INSTDIR"
+  !insertmacro DeleteOldCopies "$INSTDIR\x64"
+  !insertmacro DeleteOldCopies "$INSTDIR\x86"
+  !insertmacro DeleteOldCopies "$INSTDIR\data"
+  !insertmacro DeleteOldCopies "$INSTDIR"
   !insertmacro ReplaceInUse "${DIST}\x64\rustpinyin.dll" "$INSTDIR\x64\rustpinyin.dll"
   !insertmacro ReplaceInUse "${DIST}\x86\rustpinyin.dll" "$INSTDIR\x86\rustpinyin.dll"
   !insertmacro ReplaceInUse "${DIST}\data\sys.pyd" "$INSTDIR\data\sys.pyd"
-  SetOutPath "$INSTDIR\data"
-  File "${DIST}\data\s2t.txt"
-  SetOutPath "$INSTDIR"
-  File "${DIST}\pinyinctl.exe"
-  File "${DIST}\RustPinyinSettings.exe"
+  !insertmacro ReplaceInUse "${DIST}\data\s2t.txt" "$INSTDIR\data\s2t.txt"
+  ; The settings window or the daily job may be running too.
+  !insertmacro ReplaceInUse "${DIST}\pinyinctl.exe" "$INSTDIR\pinyinctl.exe"
+  !insertmacro ReplaceInUse "${DIST}\RustPinyinSettings.exe" "$INSTDIR\RustPinyinSettings.exe"
   File "${DIST}\README.txt"
   File "${DIST}\LICENSE.txt"
   File "${DIST}\THIRD-PARTY-NOTICES.txt"
@@ -128,24 +150,29 @@ Section "Uninstall"
   ExecWait '"$WINDIR\SysWOW64\regsvr32.exe" /u /s "$INSTDIR\x86\rustpinyin.dll"'
   Delete /REBOOTOK "$INSTDIR\x64\rustpinyin.dll"
   Delete /REBOOTOK "$INSTDIR\x86\rustpinyin.dll"
-  Delete /REBOOTOK "$INSTDIR\x64\rustpinyin.dll.old"
-  Delete /REBOOTOK "$INSTDIR\x86\rustpinyin.dll.old"
+  Delete /REBOOTOK "$INSTDIR\x64\rustpinyin.dll.old*"
+  Delete /REBOOTOK "$INSTDIR\x86\rustpinyin.dll.old*"
   Delete /REBOOTOK "$INSTDIR\data\sys.pyd"
-  Delete /REBOOTOK "$INSTDIR\data\sys.pyd.old"
-  Delete "$INSTDIR\pinyinctl.exe"
-  Delete "$INSTDIR\RustPinyinSettings.exe"
+  Delete /REBOOTOK "$INSTDIR\data\*.old*"
+  Delete /REBOOTOK "$INSTDIR\*.old*"
+  Delete /REBOOTOK "$INSTDIR\pinyinctl.exe"
+  Delete /REBOOTOK "$INSTDIR\RustPinyinSettings.exe"
   Delete "$INSTDIR\data\s2t.txt"
   Delete "$INSTDIR\README.txt"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
   Delete "$INSTDIR\uninstall.exe"
-  RMDir "$INSTDIR\x64"
-  RMDir "$INSTDIR\x86"
-  RMDir "$INSTDIR\data"
-  RMDir "$INSTDIR"
+  RMDir /REBOOTOK "$INSTDIR\x64"
+  RMDir /REBOOTOK "$INSTDIR\x86"
+  RMDir /REBOOTOK "$INSTDIR\data"
+  RMDir /REBOOTOK "$INSTDIR"
   SetShellVarContext current
   RMDir /r "$SMPROGRAMS\Rust Pinyin"
   DeleteRegKey HKLM "${UNINST_KEY}"
   ; Your learned words in %APPDATA%\RustPinyin are kept.
+  ; Files still loaded by open apps are removed at the next restart, whenever
+  ; that is: the text service is already unregistered, so there is no need to
+  ; ask for a restart now.
+  SetRebootFlag false
   ${EnableX64FSRedirection}
 SectionEnd
