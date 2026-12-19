@@ -5,7 +5,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.2.0"
+  !define VERSION "0.2.1"
 !endif
 !ifndef DIST
   !define DIST "..\dist"
@@ -17,6 +17,10 @@ InstallDir "$PROGRAMFILES64\RustPinyin"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 BrandingText "Rust Pinyin ${VERSION}"
+; Crisp text on high-DPI screens, and the Windows 10/11 UI fonts instead of
+; NSIS's default "MS Shell Dlg" (Tahoma/MS Sans Serif with SimSun fallback).
+ManifestDPIAware true
+ManifestSupportedOS all
 
 !define MUI_ICON "..\assets\rustpinyin.ico"
 !define MUI_UNICON "..\assets\rustpinyin.ico"
@@ -30,7 +34,13 @@ BrandingText "Rust Pinyin ${VERSION}"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "TradChinese"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+; Microsoft JhengHei UI / YaHei UI ship with every Windows 10/11 and pair
+; Segoe-style Latin letters with the standard Chinese UI glyphs.
+SetFont /LANG=${LANG_ENGLISH} "Microsoft JhengHei UI" 9
+SetFont /LANG=${LANG_TRADCHINESE} "Microsoft JhengHei UI" 9
+SetFont /LANG=${LANG_SIMPCHINESE} "Microsoft YaHei UI" 9
 
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustPinyin"
 
