@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 TOOLCHAIN="${TOOLCHAIN:-gnu}"
 X64="x86_64-pc-windows-$TOOLCHAIN"
 X86="i686-pc-windows-$TOOLCHAIN"
@@ -21,6 +21,14 @@ for f in 8105 base ext; do
 done
 [ -s build/dict/LICENSE ] || curl -fsSL -o build/dict/LICENSE "$RIME/LICENSE"
 
+echo "== Downloading Traditional Chinese tables (OpenCC, Apache-2.0)"
+OPENCC="https://raw.githubusercontent.com/BYVoid/OpenCC/master"
+mkdir -p build/opencc
+for f in STPhrases STCharacters TWVariants HKVariants; do
+  [ -s "build/opencc/$f.txt" ] || curl -fsSL -o "build/opencc/$f.txt" "$OPENCC/data/dictionary/$f.txt"
+done
+[ -s build/opencc/LICENSE ] || curl -fsSL -o build/opencc/LICENSE "$OPENCC/LICENSE"
+
 echo "== Tests"
 cargo test --workspace --release
 
@@ -31,12 +39,15 @@ HOST_CTL=target/release/pinyinctl
 [ -x "$HOST_CTL" ] || HOST_CTL=target/release/pinyinctl.exe
 "$HOST_CTL" build-dict "$DIST/data/sys.pyd" build/dict/8105.dict.yaml build/dict/base.dict.yaml build/dict/ext.dict.yaml
 
+"$HOST_CTL" build-s2t "$DIST/data/s2t.txt" build/opencc/STPhrases.txt build/opencc/STCharacters.txt build/opencc/TWVariants.txt build/opencc/HKVariants.txt
+
 echo "== Building Windows binaries ($TOOLCHAIN)"
-cargo build --release --target "$X64" -p pinyin-tsf -p pinyinctl
+cargo build --release --target "$X64" -p pinyin-tsf -p pinyinctl -p pinyin-settings
 cargo build --release --target "$X86" -p pinyin-tsf
 cp "target/$X64/release/rustpinyin.dll" "$DIST/x64/"
 cp "target/$X86/release/rustpinyin.dll" "$DIST/x86/"
 cp "target/$X64/release/pinyinctl.exe" "$DIST/"
+cp "target/$X64/release/RustPinyinSettings.exe" "$DIST/"
 
 echo "== Docs"
 cp docs/README.txt "$DIST/README.txt"
@@ -48,6 +59,11 @@ cp LICENSE "$DIST/LICENSE.txt"
   echo "rime-ice LICENSE (applies to data/sys.pyd):"
   echo
   cat build/dict/LICENSE
+  echo
+  echo "---------------------------------------------------------------------"
+  echo "OpenCC LICENSE (applies to data/s2t.txt):"
+  echo
+  cat build/opencc/LICENSE
 } > "$DIST/THIRD-PARTY-NOTICES.txt"
 
 echo "== Installer"

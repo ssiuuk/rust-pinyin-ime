@@ -1,11 +1,19 @@
 # Rust Pinyin 拼音输入法
 
-A modern Simplified Chinese pinyin input method for Windows 10/11, written in Rust as
+A modern pinyin input method for Windows 10/11 that types Traditional Chinese by
+default (standard, Taiwan or Hong Kong forms, via OpenCC tables) or Simplified, written in Rust as
 a replacement for the discontinued Google Pinyin IME. See
 [docs/ANALYSIS.md](docs/ANALYSIS.md) for how Google Pinyin 2.7 worked and what changed,
 and [docs/README.txt](docs/README.txt) for the user guide.
 
 ## Features
+- **Traditional or Simplified output**: Traditional by default; Ctrl+Shift+F switches.
+  Registered under both Chinese (Traditional, Taiwan) and Chinese (Simplified, PRC).
+- **Switch keys like Google Pinyin**: tap Shift for English (or Left/Right Shift, Ctrl,
+  Caps Lock), Ctrl+. for punctuation.
+- **Taskbar menu and settings window**: the 繁/简/英 icon switches modes on click and
+  opens a menu on right-click; `RustPinyinSettings.exe` covers script, keys, page size,
+  import/export, custom words, Google Drive setup/sync and phrase updates.
 - **Windows 11 native**: a Text Services Framework (TSF) text service, 64-bit and 32-bit,
   registered for desktop, Store (immersive) and taskbar/Start search contexts, with a
   Windows 11 style candidate window (rounded corners, dark mode, per-monitor DPI).
@@ -26,6 +34,7 @@ and [docs/README.txt](docs/README.txt) for the user guide.
 | `crates/pinyin-tsf` | `rustpinyin.dll`: the TSF text service, candidate window, COM registration |
 | `crates/pinyin-sync` | Google Drive OAuth + sync/backup/restore |
 | `crates/pinyinctl` | Companion CLI: build dictionaries, update, sync, import/export, scheduling |
+| `crates/pinyin-settings` | `RustPinyinSettings.exe`, the settings window |
 | `installer/setup.nsi` | NSIS installer |
 
 ## Build
@@ -55,4 +64,4 @@ pinyinctl enable
 The DLL looks for `sys.pyd` in `%ProgramFiles%\RustPinyin\data` (override with `PINYIN_SYS_DIR`).
 
 ## Licenses
-Code: MIT. Built-in dictionary data: GPL-3.0 (rime-ice). No Google code or data is used.
+Code: MIT. Built-in dictionary data: GPL-3.0 (rime-ice). Traditional tables: Apache-2.0 (OpenCC). No Google code or data is used.

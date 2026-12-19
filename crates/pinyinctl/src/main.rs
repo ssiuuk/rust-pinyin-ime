@@ -34,8 +34,14 @@ USAGE:
                                          Merge (or replace with) a Drive backup
   pinyinctl maintain                     Daily job: compact, update weekly, sync
   pinyinctl schedule install|remove      Add or remove the daily Windows task
-  pinyinctl enable|disable               Add or remove Rust Pinyin in your Windows
-                                         keyboard list (Chinese, Simplified)
+  pinyinctl enable [simplified]          Add Rust Pinyin to your Windows keyboards
+                                         (under Chinese Traditional; or Simplified PRC)
+  pinyinctl disable                      Remove it from your keyboards
+  pinyinctl set <key> <value>            Change a setting, e.g. set script simplified
+                                         (script, switch_key, page_size, full_width_punct,
+                                         start_in_english)
+  pinyinctl build-s2t <out> <STPhrases> <STCharacters> <TWVariants> <HKVariants>
+                                         Build Traditional tables from OpenCC files
   pinyinctl build-dict <out.pyd> <lists...>
                                          Build a system dictionary from word lists
 
@@ -94,11 +100,39 @@ fn run(args: &[String]) -> R {
         ["maintain"] => maintain(&sys_dir, &user_dir),
         ["schedule", "install"] => schedule(true),
         ["schedule", "remove"] => schedule(false),
-        ["enable"] => keyboard_list(true),
-        ["disable"] => keyboard_list(false),
+        ["enable"] => keyboard_list(true, TIP_TW),
+        ["enable", "simplified"] => keyboard_list(true, TIP_CN),
+        ["disable"] => {
+            let a = keyboard_list(false, TIP_TW);
+            let b = keyboard_list(false, TIP_CN);
+            a.or(b)
+        }
+        ["set", key, value] => set_setting(&user_dir, key, value),
+        ["build-s2t", out, p, c, t, h] => {
+            let rd = |f: &str| std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"));
+            let text = pinyin_core::script::build_s2t(&rd(p)?, &rd(c)?, &rd(t)?, &rd(h)?);
+            std::fs::write(out, text).map_err(|e| e.to_string())?;
+            println!("Wrote {out}");
+            Ok(())
+        }
         ["build-dict", out, inputs @ ..] if !inputs.is_empty() => build_dict(Path::new(out), inputs),
         _ => Err(format!("unknown command. Run `pinyinctl help`.\n\n{USAGE}")),
     }
+}
+
+fn set_setting(user_dir: &Path, key: &str, value: &str) -> R {
+    let mut s = pinyin_core::Settings::load(user_dir);
+    match key {
+        "script" => s.script = pinyin_core::Script::parse(value).ok_or("script: traditional, traditional-tw, traditional-hk or simplified")?,
+        "switch_key" => s.switch_key = pinyin_core::SwitchKey::parse(value).ok_or("switch_key: shift, lshift, rshift, ctrl, capslock or none")?,
+        "page_size" => s.page_size = value.parse::<usize>().map_err(|_| "page_size: 1-9")?.clamp(1, 9),
+        "full_width_punct" => s.full_width_punct = matches!(value, "true" | "1" | "yes" | "on"),
+        "start_in_english" => s.start_in_english = matches!(value, "true" | "1" | "yes" | "on"),
+        _ => return Err(format!("unknown setting {key}")),
+    }
+    s.save(user_dir).map_err(|e| e.to_string())?;
+    println!("{key} = {value}");
+    Ok(())
 }
 
 fn info(sys_dir: &Path, user_dir: &Path) -> R {
@@ -126,6 +160,7 @@ fn info(sys_dir: &Path, user_dir: &Path) -> R {
 
 fn try_convert(sys_dir: &Path, user_dir: &Path, words: &[&str]) -> R {
     let mut engine = Engine::load(sys_dir, user_dir);
+    engine.script = pinyin_core::Settings::load(user_dir).script;
     if !engine.has_system_dictionary() {
         eprintln!("warning: no system dictionary at {}", sys_dir.join("sys.pyd").display());
     }
@@ -148,7 +183,7 @@ fn try_convert(sys_dir: &Path, user_dir: &Path, words: &[&str]) -> R {
     // Interactive: type pinyin then Enter to see candidates; type a digit to
     // choose (this also teaches the engine, like real typing).
     println!("Type pinyin and press Enter. Then type 1-9 to choose, or a new input. Ctrl+D to quit.");
-    let mut session = Session::default();
+    let mut session = Session::new(pinyin_core::Settings::load(user_dir));
     let stdin = io::stdin();
     loop {
         print!("> ");
@@ -364,14 +399,17 @@ fn build_dict(out: &Path, inputs: &[&str]) -> R {
 
 /// Adds or removes the input method in the current user's keyboard list using
 /// `InstallLayoutOrTip` from input.dll (what Settings does).
-fn keyboard_list(add: bool) -> R {
+// Must match pinyin-tsf's CLSID_TEXT_SERVICE, GUID_PROFILE_TW and GUID_PROFILE.
+const TIP_TW: &str = "0404:{A03817CF-C24D-4E79-8CDB-80CC5CD3A841}{91DADA08-8CD6-40A4-85B3-EB87BE396D80}";
+const TIP_CN: &str = "0804:{A03817CF-C24D-4E79-8CDB-80CC5CD3A841}{76C76085-447B-4F2C-808E-5A07D17343DB}";
+
+fn keyboard_list(add: bool, tip: &str) -> R {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        // Must match pinyin-tsf's CLSID_TEXT_SERVICE and GUID_PROFILE.
-        const TIP: &str = "0804:{A03817CF-C24D-4E79-8CDB-80CC5CD3A841}{76C76085-447B-4F2C-808E-5A07D17343DB}";
+        let tip_str = tip;
         let lib: Vec<u16> = "input.dll\0".encode_utf16().collect();
-        let arg: Vec<u16> = TIP.encode_utf16().chain(std::iter::once(0)).collect();
+        let arg: Vec<u16> = tip_str.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let h = LoadLibraryW(lib.as_ptr());
             if h.is_null() {
@@ -391,7 +429,7 @@ fn keyboard_list(add: bool) -> R {
     }
     #[cfg(not(windows))]
     {
-        let _ = add;
+        let _ = (add, tip);
         Err("only available on Windows".into())
     }
 }

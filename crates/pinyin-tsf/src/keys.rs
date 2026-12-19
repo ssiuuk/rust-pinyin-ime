@@ -15,7 +15,7 @@ pub fn caps_lock_on() -> bool {
 
 /// Maps a virtual key to a session key using the active keyboard layout for
 /// printable characters.
-pub fn translate(vk: u32, lparam: isize) -> Option<Key> {
+pub fn translate(vk: u32, lparam: isize, caps_ignored: bool) -> Option<Key> {
     let v = VIRTUAL_KEY(vk as u16);
     let k = match v {
         VK_SPACE => Key::Space,
@@ -35,7 +35,7 @@ pub fn translate(vk: u32, lparam: isize) -> Option<Key> {
         _ => {
             if (vk as u16) >= b'A' as u16 && (vk as u16) <= b'Z' as u16 {
                 let m = modifiers();
-                let upper = m.shift ^ caps_lock_on();
+                let upper = m.shift ^ (caps_lock_on() && !caps_ignored);
                 let c = (b'a' + (vk as u8 - b'A')) as char;
                 return Some(Key::Char(if upper { c.to_ascii_uppercase() } else { c }));
             }

@@ -1,15 +1,31 @@
-Rust Pinyin 拼音输入法
+Rust Pinyin 拼音輸入法
 ======================
 
-A modern Simplified Chinese pinyin input method for Windows 10 and 11, written in
-Rust as a replacement for the discontinued Google Pinyin IME.
+A modern pinyin input method for Windows 10 and 11, written in Rust as a
+replacement for the discontinued Google Pinyin IME. It types Traditional Chinese
+by default (standard, Taiwan or Hong Kong forms) and Simplified Chinese on request.
 
 GETTING STARTED
-  After installing, press Win+Space and pick "Rust Pinyin 拼音输入法".
-  If it is not listed, open a command prompt and run:
+  After installing, press Win+Space and pick "Rust Pinyin 拼音輸入法".
+  It is added under Chinese (Traditional, Taiwan). If it is not listed, run:
       "C:\Program Files\RustPinyin\pinyinctl.exe" enable
-  (Or Settings > Time & language > Language & region > Chinese (Simplified) >
-  Language options > Add a keyboard.)
+  To also list it under Chinese (Simplified, PRC):
+      "C:\Program Files\RustPinyin\pinyinctl.exe" enable simplified
+  (The output script is a setting, so either entry types Traditional or Simplified.)
+
+MENU AND SETTINGS
+  The taskbar shows 繁 (Traditional), 简 (Simplified) or 英 (English) next to the
+  language indicator. Click it to switch Chinese/English; right-click it for the
+  menu: Traditional/Simplified, Chinese punctuation, import/export, Google Drive
+  sync, popular phrase update, user folder and Settings.
+  Start menu > Rust Pinyin > Rust Pinyin Settings opens the settings window.
+
+SWITCHING
+  Shift (tap alone)      Chinese / English, as in Google Pinyin. In Settings you
+                         can use Left Shift only, Right Shift only, Ctrl, Caps Lock
+                         or nothing instead.
+  Ctrl+Shift+F           Traditional / Simplified
+  Ctrl+.                 Chinese / English punctuation
 
 TYPING
   Type pinyin            nihaoshijie  -> 你好世界   (whole sentences are formed)
@@ -21,7 +37,6 @@ TYPING
   Enter                  type the letters as they are
   Esc                    cancel
   Backspace              delete a letter; after a partial choice, undo it
-  Shift (tap)            switch Chinese / English
   Ctrl+Delete            remove the highlighted learned word (or hide a word)
   Punctuation            Chinese punctuation in Chinese mode: ，。？！“”《》、
 
@@ -32,6 +47,7 @@ LEARNING
       pinyinctl add 张三丰 zhang san feng
 
 YOUR DICTIONARY: EXPORT, IMPORT, GOOGLE DRIVE
+  Use Settings (or the taskbar menu) > Import / Export, or from a command prompt:
   pinyinctl export mywords.tsv            save your words to a file
   pinyinctl import mywords.tsv            merge a word list back in
       Also reads Google Pinyin, Sogou, QQ and Rime text exports:
@@ -45,7 +61,9 @@ YOUR DICTIONARY: EXPORT, IMPORT, GOOGLE DRIVE
    4. APIs & Services > Credentials > Create credentials > OAuth client ID >
       Application type "Desktop app". Download the JSON file.
    5. Save it as %APPDATA%\RustPinyin\google_client.json
-   6. Run:  pinyinctl drive sign-in
+   6. In Settings, click Google Drive > Set up… and choose that file
+      (or save it as %APPDATA%\RustPinyin\google_client.json and run
+      pinyinctl drive sign-in).
   Then:
       pinyinctl drive sync          two-way sync now (also runs daily)
       pinyinctl drive backup        upload a dated backup
@@ -61,10 +79,14 @@ NEW POPULAR PHRASES FROM THE INTERNET
   You can also drop any word list (.txt/.tsv/.dict.yaml) into
   %APPDATA%\RustPinyin\dicts\ and it is used right away.
 
-SETTINGS
-  %APPDATA%\RustPinyin\settings.ini:
+SETTINGS FILE
+  The settings window writes %APPDATA%\RustPinyin\settings.ini:
+      script=traditional        (traditional, traditional-tw, traditional-hk, simplified)
+      switch_key=shift          (shift, lshift, rshift, ctrl, capslock, none)
+      start_in_english=false
       page_size=7
       full_width_punct=true
+  Or from a command prompt:  pinyinctl set script simplified
 
 FILES
   C:\Program Files\RustPinyin\       program, built-in dictionary

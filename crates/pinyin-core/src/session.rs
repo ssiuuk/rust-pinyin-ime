@@ -32,20 +32,74 @@ pub struct Modifiers {
     pub alt: bool,
 }
 
-#[derive(Debug, Clone)]
+/// The key that switches between Chinese and English when tapped alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SwitchKey {
+    /// Either Shift key (Google Pinyin's default).
+    #[default]
+    Shift,
+    LeftShift,
+    RightShift,
+    /// Either Ctrl key.
+    Ctrl,
+    /// Caps Lock (Caps Lock then no longer types capitals).
+    CapsLock,
+    None,
+}
+
+impl SwitchKey {
+    pub const ALL: [SwitchKey; 6] =
+        [SwitchKey::Shift, SwitchKey::LeftShift, SwitchKey::RightShift, SwitchKey::Ctrl, SwitchKey::CapsLock, SwitchKey::None];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SwitchKey::Shift => "shift",
+            SwitchKey::LeftShift => "lshift",
+            SwitchKey::RightShift => "rshift",
+            SwitchKey::Ctrl => "ctrl",
+            SwitchKey::CapsLock => "capslock",
+            SwitchKey::None => "none",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SwitchKey::Shift => "Shift (either)",
+            SwitchKey::LeftShift => "Left Shift",
+            SwitchKey::RightShift => "Right Shift",
+            SwitchKey::Ctrl => "Ctrl",
+            SwitchKey::CapsLock => "Caps Lock",
+            SwitchKey::None => "None",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<SwitchKey> {
+        SwitchKey::ALL.into_iter().find(|k| k.as_str() == s.trim().to_ascii_lowercase())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     /// Candidates per page (1-9).
     pub page_size: usize,
     /// Type Chinese punctuation (，。？) in Chinese mode.
     pub full_width_punct: bool,
+    /// Script of the output: Traditional by default.
+    pub script: crate::script::Script,
+    /// Tapping this key alone switches Chinese/English.
+    pub switch_key: SwitchKey,
+    /// Start in English mode.
+    pub start_in_english: bool,
 }
+
+pub const SETTINGS_FILE: &str = "settings.ini";
 
 impl Settings {
     /// Reads `settings.ini` in the user folder (`page_size=7`,
     /// `full_width_punct=true`). Missing or bad values keep their defaults.
     pub fn load(user_dir: &std::path::Path) -> Self {
         let mut s = Settings::default();
-        let Ok(text) = std::fs::read_to_string(user_dir.join("settings.ini")) else { return s };
+        let Ok(text) = std::fs::read_to_string(user_dir.join(SETTINGS_FILE)) else { return s };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match (k.trim(), v.trim()) {
@@ -55,16 +109,57 @@ impl Settings {
                     }
                 }
                 ("full_width_punct", v) => s.full_width_punct = matches!(v, "true" | "1" | "yes"),
+                ("script", v) => s.script = crate::script::Script::parse(v).unwrap_or(s.script),
+                ("switch_key", v) => s.switch_key = SwitchKey::parse(v).unwrap_or(s.switch_key),
+                ("start_in_english", v) => s.start_in_english = matches!(v, "true" | "1" | "yes"),
                 _ => {}
             }
         }
         s
     }
+
+    /// Writes `settings.ini` (atomically, so running apps never read half a file).
+    pub fn save(&self, user_dir: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(user_dir)?;
+        let text = format!(
+            "# Rust Pinyin settings. Changes apply when you next start typing.\n\
+             # script: traditional | traditional-tw | traditional-hk | simplified\n\
+             script={}\n\
+             # switch_key (tap alone to switch Chinese/English): shift | lshift | rshift | ctrl | capslock | none\n\
+             switch_key={}\n\
+             start_in_english={}\n\
+             page_size={}\n\
+             full_width_punct={}\n",
+            self.script.as_str(),
+            self.switch_key.as_str(),
+            self.start_in_english,
+            self.page_size,
+            self.full_width_punct
+        );
+        let p = user_dir.join(SETTINGS_FILE);
+        let tmp = p.with_extension("ini.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &p).or_else(|_| {
+            let _ = std::fs::remove_file(&p);
+            std::fs::rename(&tmp, &p)
+        })
+    }
+
+    /// Modification stamp of the settings file, to notice changes.
+    pub fn stamp(user_dir: &std::path::Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(user_dir.join(SETTINGS_FILE)).and_then(|m| m.modified()).ok()
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { page_size: 7, full_width_punct: true }
+        Settings {
+            page_size: 7,
+            full_width_punct: true,
+            script: crate::script::Script::default(),
+            switch_key: SwitchKey::default(),
+            start_in_english: false,
+        }
     }
 }
 
@@ -103,8 +198,8 @@ impl Default for Session {
 impl Session {
     pub fn new(settings: Settings) -> Self {
         Session {
+            chinese: !settings.start_in_english,
             settings,
-            chinese: true,
             raw: String::new(),
             consumed: 0,
             choices: Vec::new(),
@@ -397,7 +492,13 @@ impl Session {
         self.reset();
     }
 
-    fn reconvert(&mut self, engine: &Engine) {
+    /// Applies new settings (keeps the current mode and composition).
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+    }
+
+    fn reconvert(&mut self, engine: &mut Engine) {
+        engine.script = self.settings.script;
         self.conv = engine.convert(&self.raw[self.consumed..]);
         self.highlight = 0;
     }

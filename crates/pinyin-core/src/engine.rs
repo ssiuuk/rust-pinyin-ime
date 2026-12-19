@@ -90,6 +90,9 @@ pub struct Engine {
     online: Option<SysDict>,
     layers: Vec<MemDict>,
     pub user: UserStore,
+    /// Script of the candidates shown (Traditional by default).
+    pub script: crate::script::Script,
+    s2t: Option<crate::script::S2T>,
     user_dir: Option<PathBuf>,
     online_name: Option<PathBuf>,
     layers_stamp: Vec<(PathBuf, Option<SystemTime>)>,
@@ -97,7 +100,17 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(sys: Option<SysDict>, layers: Vec<MemDict>, user: UserStore) -> Self {
-        Engine { sys, online: None, layers, user, user_dir: None, online_name: None, layers_stamp: Vec::new() }
+        Engine {
+            sys,
+            online: None,
+            layers,
+            user,
+            script: crate::script::Script::default(),
+            s2t: None,
+            user_dir: None,
+            online_name: None,
+            layers_stamp: Vec::new(),
+        }
     }
 
     /// Loads everything from the data folders:
@@ -107,6 +120,7 @@ impl Engine {
     pub fn load(sys_dir: &Path, user_dir: &Path) -> Self {
         let sys = SysDict::open(&sys_dir.join("sys.pyd")).ok();
         let mut e = Engine::new(sys, Vec::new(), UserStore::open(user_dir));
+        e.s2t = crate::script::S2T::load(&sys_dir.join(crate::script::S2T_FILE));
         e.user_dir = Some(user_dir.to_path_buf());
         e.refresh();
         e
@@ -141,6 +155,36 @@ impl Engine {
             self.layers = load_layers(&dir);
             self.layers_stamp = stamp;
         }
+    }
+
+    /// Sets the Simplified -> Traditional tables (tests and tools).
+    pub fn set_s2t(&mut self, t: crate::script::S2T) {
+        self.s2t = Some(t);
+    }
+
+    /// Converts the candidates' display text to the chosen script. Their `parts`
+    /// stay in Simplified, which is what the dictionaries and learning use.
+    fn apply_script(&self, conv: &mut Conversion) {
+        let Some(t) = &self.s2t else { return };
+        if !self.script.is_traditional() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(conv.candidates.len());
+        for c in conv.candidates.drain(..) {
+            if c.kind == CandidateKind::Raw {
+                out.push(c);
+                continue;
+            }
+            for f in t.forms(&c.text, self.script) {
+                if seen.insert(f.clone()) {
+                    let mut c2 = c.clone();
+                    c2.text = f;
+                    out.push(c2);
+                }
+            }
+        }
+        conv.candidates = out;
     }
 
     /// Replaces the extra layers.
@@ -332,6 +376,7 @@ impl Engine {
             );
         }
 
+        self.apply_script(&mut conv);
         if conv.candidates.is_empty() {
             let raw: String = input.chars().filter(|c| *c != '\'').collect();
             conv.candidates.push(Candidate {
@@ -672,6 +717,19 @@ pub(crate) mod tests {
         let learned = c.candidates.into_iter().find(|c| c.text == "张三" && c.kind == CandidateKind::Word).unwrap();
         e.forget(&learned);
         assert!(!e.convert("zhangsan").candidates.iter().any(|c| c.text == "张三" && c.kind == CandidateKind::Word));
+    }
+
+    #[test]
+    fn traditional_output() {
+        let mut e = test_engine();
+        e.set_s2t(crate::script::S2T::parse(&crate::script::build_s2t(
+            "", "你\t你\n好\t好\n世\t世\n界\t界\n张\t張\n这\t這\n是\t是\n", "", "",
+        )));
+        let c = e.convert("zhang");
+        assert_eq!(c.candidates[0].text, "張");
+        assert_eq!(c.candidates[0].parts[0].text, "张");
+        e.script = crate::script::Script::Simplified;
+        assert_eq!(e.convert("zhang").candidates[0].text, "张");
     }
 
     #[test]

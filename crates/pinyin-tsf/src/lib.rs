@@ -22,6 +22,8 @@ mod edit;
 #[cfg(windows)]
 mod keys;
 #[cfg(windows)]
+mod langbar;
+#[cfg(windows)]
 mod register;
 #[cfg(windows)]
 mod service;
@@ -33,10 +35,15 @@ pub use dll::{DllCanUnloadNow, DllGetClassObject, DllRegisterServer, DllUnregist
 
 /// COM class id of the text service.
 pub const CLSID_TEXT_SERVICE: u128 = 0xa03817cf_c24d_4e79_8cdb_80cc5cd3a841;
-/// The language profile (Chinese, Simplified) registered with TSF.
+/// The language profile under Chinese (Simplified, PRC).
 pub const GUID_PROFILE: u128 = 0x76c76085_447b_4f2c_808e_5a07d17343db;
+/// The language profile under Chinese (Traditional, Taiwan). Both profiles are
+/// the same input method; the output script is a setting (Traditional by default).
+pub const GUID_PROFILE_TW: u128 = 0x91dada08_8cd6_40a4_85b3_eb87be396d80;
 /// Display attribute for text being composed (dotted underline).
 pub const GUID_DISPLAY_ATTRIBUTE_INPUT: u128 = 0x7ab10f3d_27fa_4773_8fc1_31d6d033e6b5;
 /// Simplified Chinese (PRC).
 pub const LANGID_ZH_CN: u16 = 0x0804;
-pub const DISPLAY_NAME: &str = "Rust Pinyin 拼音输入法";
+/// Traditional Chinese (Taiwan).
+pub const LANGID_ZH_TW: u16 = 0x0404;
+pub const DISPLAY_NAME: &str = "Rust Pinyin 拼音輸入法";

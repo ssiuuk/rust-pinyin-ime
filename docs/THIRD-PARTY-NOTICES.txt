@@ -7,6 +7,10 @@ https://github.com/iDvel/rime-ice (cn_dicts/8105, base and ext), licensed under
 the GNU General Public License v3.0. The unmodified source lists are available
 from that repository; scripts/build-release.sh shows exactly how they are compiled.
 
+data/s2t.txt (Simplified to Traditional conversion) is built from OpenCC,
+https://github.com/BYVoid/OpenCC (STPhrases, STCharacters, TWVariants,
+HKVariants), licensed under the Apache License 2.0.
+
 Online phrase updates download, at your request, word lists from the sources in
 %APPDATA%\RustPinyin\sources.txt (by default rime-ice and Sogou's public
 "网络流行新词" cell dictionary). Those lists remain under their owners' terms.

@@ -141,6 +141,10 @@ impl CandidateWindow {
         Some(CandidateWindow { hwnd, state })
     }
 
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     pub fn set_on_click(&self, f: Option<Box<dyn Fn(usize)>>) {
         self.state.borrow_mut().on_click = f;
     }

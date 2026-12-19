@@ -5,16 +5,21 @@ use crate::candwin::{CandidateWindow, View};
 use crate::display::{AttributeEnum, InputAttribute};
 use crate::edit::EditSession;
 use crate::keys;
-use pinyin_core::{default_dirs, Engine, Session, Settings};
+use crate::langbar::{cmd, track_menu, ButtonEvent, ModeButton, ModeState};
+use pinyin_core::{default_dirs, Engine, Script, Session, Settings, SwitchKey};
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::SystemTime;
 use windows::core::{implement, ComObject, IUnknownImpl, Interface, Ref, Result, BOOL, GUID};
-use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LSHIFT, VK_RSHIFT, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LSHIFT, VK_OEM_PERIOD, VK_RCONTROL, VK_RSHIFT, VK_SHIFT,
+};
 use windows::Win32::UI::TextServices::*;
 
 /// One engine per process, shared by every text service instance (one per UI
@@ -28,6 +33,15 @@ fn engine() -> MutexGuard<'static, Engine> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Which modifier tap is in progress (pressed with no other key yet).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tap {
+    None,
+    LeftShift,
+    RightShift,
+    Ctrl,
+}
+
 struct Inner {
     thread_mgr: Option<ITfThreadMgr>,
     client_id: u32,
@@ -35,8 +49,11 @@ struct Inner {
     composition: Option<ITfComposition>,
     session: Session,
     window: Option<CandidateWindow>,
-    shift_pending: bool,
+    button: Option<ComObject<ModeButton>>,
+    tap: Tap,
     attr_atom: Option<u32>,
+    user_dir: PathBuf,
+    settings_stamp: Option<SystemTime>,
 }
 
 #[implement(ITfTextInputProcessorEx, ITfKeyEventSink, ITfCompositionSink, ITfThreadMgrEventSink, ITfDisplayAttributeProvider)]
@@ -56,8 +73,11 @@ impl TextService {
                 composition: None,
                 session: Session::new(Settings::load(&user_dir)),
                 window: None,
-                shift_pending: false,
+                button: None,
+                tap: Tap::None,
                 attr_atom: None,
+                settings_stamp: Settings::stamp(&user_dir),
+                user_dir,
             })),
         }
     }
@@ -94,13 +114,13 @@ fn caret_rect() -> RECT {
     unsafe {
         let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
         if GetGUIThreadInfo(0, &mut gti).is_ok() && !gti.hwndCaret.is_invalid() {
-            let mut tl = windows::Win32::Foundation::POINT { x: gti.rcCaret.left, y: gti.rcCaret.top };
-            let mut br = windows::Win32::Foundation::POINT { x: gti.rcCaret.right, y: gti.rcCaret.bottom };
+            let mut tl = POINT { x: gti.rcCaret.left, y: gti.rcCaret.top };
+            let mut br = POINT { x: gti.rcCaret.right, y: gti.rcCaret.bottom };
             let _ = ClientToScreen(gti.hwndCaret, &mut tl);
             let _ = ClientToScreen(gti.hwndCaret, &mut br);
             return RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
         }
-        let mut p = windows::Win32::Foundation::POINT::default();
+        let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         RECT { left: p.x, top: p.y, right: p.x, bottom: p.y + 16 }
     }
@@ -117,6 +137,25 @@ unsafe fn caret_to_end(ec: u32, ctx: &ITfContext, range: &ITfRange) -> Result<()
     let res = ctx.SetSelection(ec, std::slice::from_ref(&sel));
     drop(ManuallyDrop::into_inner(sel.range));
     res
+}
+
+/// The install folder (the DLL lives in its x64 or x86 subfolder).
+fn install_dir() -> Option<PathBuf> {
+    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetModuleFileNameW(Some(crate::dll::module().into()), &mut buf) } as usize;
+    let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+    Some(p.parent()?.parent()?.to_path_buf())
+}
+
+/// Opens the settings app, optionally straight into an action.
+fn launch_settings(arg: Option<&str>) {
+    let Some(dir) = install_dir() else { return };
+    let mut c = std::process::Command::new(dir.join("RustPinyinSettings.exe"));
+    if let Some(a) = arg {
+        c.arg(a);
+    }
+    let _ = c.spawn();
 }
 
 impl TextService_Impl {
@@ -224,6 +263,142 @@ impl TextService_Impl {
         }
     }
 
+    fn flash(&self, text: &str) {
+        if let Some(w) = &self.inner.borrow().window {
+            w.flash(text, caret_rect());
+        }
+    }
+
+    fn mode_state(&self) -> ModeState {
+        let i = self.inner.borrow();
+        ModeState {
+            chinese: i.session.is_chinese(),
+            script: i.session.settings.script,
+            full_width_punct: i.session.settings.full_width_punct,
+        }
+    }
+
+    /// Pushes the current mode to the taskbar button and the TSF compartments.
+    fn publish_mode(&self) {
+        let s = self.mode_state();
+        let (button, tm, tid) = {
+            let i = self.inner.borrow();
+            (i.button.clone(), i.thread_mgr.clone(), i.client_id)
+        };
+        if let Some(b) = button {
+            b.set_state(s);
+        }
+        if let Some(tm) = tm {
+            unsafe {
+                if let Ok(cm) = tm.cast::<ITfCompartmentMgr>() {
+                    if let Ok(c) = cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) {
+                        let v = i4_variant(if s.chinese { TF_CONVERSIONMODE_NATIVE as i32 } else { 0 });
+                        let _ = c.SetValue(tid, &v);
+                    }
+                    if let Ok(c) = cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) {
+                        let _ = c.SetValue(tid, &i4_variant(1));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reloads settings.ini if another app or the settings window changed it.
+    fn reload_settings_if_changed(&self) {
+        let mut i = self.inner.borrow_mut();
+        let stamp = Settings::stamp(&i.user_dir);
+        if stamp != i.settings_stamp {
+            i.settings_stamp = stamp;
+            let s = Settings::load(&i.user_dir);
+            i.session.set_settings(s);
+            drop(i);
+            self.publish_mode();
+        }
+    }
+
+    /// Saves a settings change so every app (and the next session) uses it.
+    fn change_settings(&self, f: impl FnOnce(&mut Settings)) {
+        {
+            let mut i = self.inner.borrow_mut();
+            let mut s = i.session.settings.clone();
+            f(&mut s);
+            let _ = s.save(&i.user_dir);
+            i.settings_stamp = Settings::stamp(&i.user_dir);
+            i.session.set_settings(s);
+        }
+        self.publish_mode();
+    }
+
+    fn toggle_mode(&self, ctx: Option<&ITfContext>) {
+        let (composing, chinese) = {
+            let mut i = self.inner.borrow_mut();
+            let was = i.session.is_composing();
+            i.session.toggle_mode();
+            (was, i.session.is_chinese())
+        };
+        if composing {
+            let ctx = ctx.cloned().or_else(|| self.composition_context());
+            if let Some(ctx) = ctx {
+                let _ = self.sync_document(&ctx);
+            }
+        }
+        // Windows does not show this mode by itself while typing; flash it.
+        let script = self.inner.borrow().session.settings.script;
+        self.flash(match (chinese, script.is_traditional()) {
+            (false, _) => "英 English",
+            (true, true) => "繁 中文",
+            (true, false) => "简 中文",
+        });
+        self.publish_mode();
+    }
+
+    fn set_script(&self, script: Script) {
+        self.change_settings(|s| s.script = script);
+        self.flash(if script.is_traditional() { "繁體中文" } else { "简体中文" });
+    }
+
+    fn run_command(&self, id: u32) {
+        match id {
+            cmd::TOGGLE_MODE => self.toggle_mode(None),
+            cmd::SCRIPT_TRAD => self.set_script(Script::Traditional),
+            cmd::SCRIPT_TW => self.set_script(Script::TraditionalTw),
+            cmd::SCRIPT_HK => self.set_script(Script::TraditionalHk),
+            cmd::SCRIPT_SIMP => self.set_script(Script::Simplified),
+            cmd::PUNCT => {
+                self.change_settings(|s| s.full_width_punct = !s.full_width_punct);
+                let on = self.inner.borrow().session.settings.full_width_punct;
+                self.flash(if on { "，。 中文標點" } else { ",. English punctuation" });
+            }
+            cmd::SETTINGS => launch_settings(None),
+            cmd::IMPORT => launch_settings(Some("--import")),
+            cmd::EXPORT => launch_settings(Some("--export")),
+            cmd::SYNC => launch_settings(Some("--sync")),
+            cmd::UPDATE => launch_settings(Some("--update")),
+            cmd::USER_FOLDER => {
+                let dir = self.inner.borrow().user_dir.clone();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_button(&self, e: ButtonEvent) {
+        match e {
+            ButtonEvent::ToggleMode => self.toggle_mode(None),
+            ButtonEvent::Command(id) => self.run_command(id),
+            ButtonEvent::ShowMenu(pt) => {
+                let owner = self.inner.borrow().window.as_ref().map(|w| w.hwnd());
+                if let Some(owner) = owner {
+                    let id = track_menu(owner, pt, self.mode_state());
+                    if id != 0 {
+                        self.run_command(id);
+                    }
+                }
+            }
+        }
+    }
+
     /// The context of the current composition, if any.
     fn composition_context(&self) -> Option<ITfContext> {
         let comp = self.inner.borrow().composition.clone()?;
@@ -290,6 +465,19 @@ impl TextService_Impl {
             w.set_on_click(Some(Box::new(move |i| this.on_candidate_click(i))));
         }
         self.inner.borrow_mut().window = window;
+
+        // Taskbar input-mode button (繁/简/英) with the menu.
+        let button = ComObject::new(ModeButton::new(self.mode_state()));
+        let this = self.this();
+        button.set_handler(Some(Box::new(move |e| this.on_button(e))));
+        unsafe {
+            if let Ok(lbm) = tm.cast::<ITfLangBarItemMgr>() {
+                let item: ITfLangBarItem = button.to_interface::<ITfLangBarItemButton>().cast()?;
+                let _ = lbm.AddItem(&item);
+            }
+        }
+        self.inner.borrow_mut().button = Some(button);
+        self.publish_mode();
         // Load dictionaries now rather than on the first key press.
         drop(engine());
         Ok(())
@@ -297,16 +485,26 @@ impl TextService_Impl {
 
     fn deactivate(&self) -> Result<()> {
         self.abandon_composition();
-        let (tm, tid, cookie, window) = {
+        let (tm, tid, cookie, window, button) = {
             let mut i = self.inner.borrow_mut();
-            (i.thread_mgr.take(), i.client_id, i.thread_mgr_cookie.take(), i.window.take())
+            (i.thread_mgr.take(), i.client_id, i.thread_mgr_cookie.take(), i.window.take(), i.button.take())
         };
         if let Some(w) = window {
             w.set_on_click(None);
             drop(w);
         }
+        if let Some(b) = &button {
+            b.set_handler(None);
+        }
         if let Some(tm) = tm {
             unsafe {
+                if let Some(b) = &button {
+                    if let (Ok(lbm), Ok(item)) =
+                        (tm.cast::<ITfLangBarItemMgr>(), b.to_interface::<ITfLangBarItemButton>().cast::<ITfLangBarItem>())
+                    {
+                        let _ = lbm.RemoveItem(&item);
+                    }
+                }
                 if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
                     let _ = km.UnadviseKeyEventSink(tid);
                 }
@@ -319,19 +517,73 @@ impl TextService_Impl {
         Ok(())
     }
 
-    fn is_shift(vk: u32) -> bool {
-        vk == VK_SHIFT.0 as u32 || vk == VK_LSHIFT.0 as u32 || vk == VK_RSHIFT.0 as u32
+    /// Which tap a modifier key-down starts, given lparam's scan code.
+    fn tap_for(vk: u32, lparam: isize) -> Tap {
+        let scan = (lparam >> 16) & 0xff;
+        if vk == VK_SHIFT.0 as u32 {
+            if scan == 0x36 {
+                Tap::RightShift
+            } else {
+                Tap::LeftShift
+            }
+        } else if vk == VK_LSHIFT.0 as u32 {
+            Tap::LeftShift
+        } else if vk == VK_RSHIFT.0 as u32 {
+            Tap::RightShift
+        } else if vk == VK_CONTROL.0 as u32 || vk == VK_LCONTROL.0 as u32 || vk == VK_RCONTROL.0 as u32 {
+            Tap::Ctrl
+        } else {
+            Tap::None
+        }
+    }
+
+    fn tap_matches(tap: Tap, key: SwitchKey) -> bool {
+        matches!(
+            (key, tap),
+            (SwitchKey::Shift, Tap::LeftShift | Tap::RightShift)
+                | (SwitchKey::LeftShift, Tap::LeftShift)
+                | (SwitchKey::RightShift, Tap::RightShift)
+                | (SwitchKey::Ctrl, Tap::Ctrl)
+        )
+    }
+
+    /// Ctrl+Shift+F (Traditional/Simplified) and Ctrl+. (punctuation), as in
+    /// Google Pinyin.
+    fn hotkey(vk: u32) -> Option<u32> {
+        let m = keys::modifiers();
+        if !m.ctrl || m.alt {
+            return None;
+        }
+        if m.shift && vk == b'F' as u32 {
+            Some(cmd::SCRIPT_TRAD) // toggled in OnKeyDown
+        } else if !m.shift && vk == VK_OEM_PERIOD.0 as u32 {
+            Some(cmd::PUNCT)
+        } else {
+            None
+        }
     }
 
     fn test_key(&self, wparam: WPARAM, lparam: LPARAM) -> bool {
         let vk = wparam.0 as u32;
         let mut i = self.inner.borrow_mut();
-        if Self::is_shift(vk) {
-            i.shift_pending = true;
+        let tap = Self::tap_for(vk, lparam.0);
+        if tap != Tap::None {
+            // A modifier going down: a tap if released before any other key.
+            // (Key repeat sends more downs of the same key; keep the tap.)
+            if i.tap != tap {
+                i.tap = if i.tap == Tap::None { tap } else { Tap::None };
+            }
             return false;
         }
-        i.shift_pending = false;
-        match keys::translate(vk, lparam.0) {
+        i.tap = Tap::None;
+        if vk == VK_CAPITAL.0 as u32 && i.session.settings.switch_key == SwitchKey::CapsLock {
+            return true;
+        }
+        if Self::hotkey(vk).is_some() {
+            return true;
+        }
+        let caps_ignored = i.session.settings.switch_key == SwitchKey::CapsLock;
+        match keys::translate(vk, lparam.0, caps_ignored) {
             Some(k) => i.session.wants(k, keys::modifiers()),
             None => false,
         }
@@ -361,6 +613,8 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             self.hide_candidates();
         } else {
             engine().refresh();
+            self.reload_settings_if_changed();
+            self.publish_mode();
         }
         Ok(())
     }
@@ -373,7 +627,26 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         if !self.test_key(wparam, lparam) {
             return Ok(false.into());
         }
-        let Some(key) = keys::translate(wparam.0 as u32, lparam.0) else { return Ok(false.into()) };
+        let vk = wparam.0 as u32;
+        if vk == VK_CAPITAL.0 as u32 {
+            self.toggle_mode(pic.ok().ok());
+            // Let Caps Lock through so its light stays in step.
+            return Ok(false.into());
+        }
+        if let Some(c) = Self::hotkey(vk) {
+            if c == cmd::SCRIPT_TRAD {
+                let cur = self.inner.borrow().session.settings.script;
+                self.set_script(if cur.is_traditional() { Script::Simplified } else { Script::Traditional });
+            } else {
+                self.run_command(c);
+            }
+            return Ok(true.into());
+        }
+        if !self.inner.borrow().session.is_composing() {
+            self.reload_settings_if_changed();
+        }
+        let caps_ignored = self.inner.borrow().session.settings.switch_key == SwitchKey::CapsLock;
+        let Some(key) = keys::translate(vk, lparam.0, caps_ignored) else { return Ok(false.into()) };
         let handled = {
             let mut i = self.inner.borrow_mut();
             let mut e = engine();
@@ -387,29 +660,19 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         Ok(handled.into())
     }
 
-    fn OnTestKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
-        // A Shift press and release with no other key toggles Chinese/English.
-        // The key-up itself is passed on so apps never see Shift stuck down.
+    fn OnTestKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        // Tapping the switch key alone toggles Chinese/English. The key-up itself
+        // is passed on so apps never see the modifier stuck down.
         let vk = wparam.0 as u32;
-        if Self::is_shift(vk) {
-            let toggle = std::mem::take(&mut self.inner.borrow_mut().shift_pending);
-            if toggle {
-                let (composing, chinese) = {
-                    let mut i = self.inner.borrow_mut();
-                    let was = i.session.is_composing();
-                    i.session.toggle_mode();
-                    (was, i.session.is_chinese())
-                };
-                // Windows shows no Chinese/English state for this toggle, so
-                // flash it next to the caret.
-                if let Some(w) = &self.inner.borrow().window {
-                    w.flash(if chinese { "中 Chinese" } else { "英 English" }, caret_rect());
-                }
-                if composing {
-                    if let Ok(ctx) = pic.ok() {
-                        let _ = self.sync_document(ctx);
-                    }
-                }
+        let tap = Self::tap_for(vk, lparam.0);
+        if tap != Tap::None {
+            let (pending, key) = {
+                let mut i = self.inner.borrow_mut();
+                let p = std::mem::replace(&mut i.tap, Tap::None);
+                (p, i.session.settings.switch_key)
+            };
+            if pending == tap && Self::tap_matches(tap, key) {
+                self.toggle_mode(pic.ok().ok());
             }
         }
         Ok(false.into())

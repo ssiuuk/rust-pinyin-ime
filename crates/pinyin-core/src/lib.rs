@@ -3,13 +3,15 @@
 
 pub mod engine;
 pub mod lexicon;
+pub mod script;
 pub mod session;
 pub mod syllable;
 pub mod update;
 pub mod userdict;
 
 pub use engine::{Candidate, CandidateKind, Conversion, Engine};
-pub use session::{Key, Modifiers, Session, Settings};
+pub use script::Script;
+pub use session::{Key, Modifiers, Session, Settings, SwitchKey};
 
 use std::path::PathBuf;
 
