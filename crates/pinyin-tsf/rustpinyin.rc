@@ -2,8 +2,8 @@
 1 ICON "../../assets/rustpinyin.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,3,2,0
-PRODUCTVERSION 0,3,2,0
+FILEVERSION 0,3,3,0
+PRODUCTVERSION 0,3,3,0
 FILEOS 0x40004
 FILETYPE 0x2
 BEGIN
@@ -12,9 +12,9 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "FileDescription", "Rust Pinyin IME text service"
-      VALUE "FileVersion", "0.3.2"
+      VALUE "FileVersion", "0.3.3"
       VALUE "ProductName", "Rust Pinyin"
-      VALUE "ProductVersion", "0.3.2"
+      VALUE "ProductVersion", "0.3.3"
       VALUE "OriginalFilename", "rustpinyin.dll"
     END
   END

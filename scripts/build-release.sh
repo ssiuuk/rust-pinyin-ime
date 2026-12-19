@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.3.2}"
+VERSION="${VERSION:-0.3.3}"
 TOOLCHAIN="${TOOLCHAIN:-gnu}"
 X64="x86_64-pc-windows-$TOOLCHAIN"
 X86="i686-pc-windows-$TOOLCHAIN"

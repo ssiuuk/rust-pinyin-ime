@@ -47,6 +47,8 @@ pub fn detect_drive_folders() -> Vec<PathBuf> {
     }
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
         let home = PathBuf::from(home);
+        // Mirror mode puts "My Drive" straight in the user folder.
+        roots.push(home.clone());
         roots.push(home.join("Google Drive"));
         roots.push(home.join("GoogleDrive"));
     }

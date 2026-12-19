@@ -76,8 +76,8 @@ YOUR DICTIONARY: EXPORT, IMPORT, GOOGLE DRIVE
   Google Drive sync, the easy way (Google Drive for desktop):
    1. Install Google Drive for desktop (https://www.google.com/drive/download/)
       and sign in. Your Drive appears as a drive, usually G:\My Drive.
-   2. In Settings, click Google Drive > Set up… and choose Yes.
-      (Or: pinyinctl drive folder auto)
+   2. In Settings, click Google Drive > Set up… and choose your Google Drive
+      folder (e.g. G:\My Drive). (Or: pinyinctl drive folder auto)
   Your words are kept in My Drive\RustPinyin\userdict.tsv and merged with every
   PC that uses the same folder, daily or with Sync now. Any folder works:
       pinyinctl drive folder "D:\Dropbox\RustPinyin"      pinyinctl drive folder off

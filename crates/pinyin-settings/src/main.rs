@@ -35,7 +35,6 @@ mod win {
         GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OPENFILENAMEW,
     };
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-    use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     const WM_TASK_DONE: u32 = WM_APP + 1;
@@ -337,8 +336,7 @@ mod win {
             return;
         }
         let text = match (has_client, signed_in) {
-            (false, _) => "未設定 Not set up. Click Set up… (one-time, about 5 minutes).".to_string(),
-            (true, false) => "未登入 Not signed in. Click Set up… to sign in.".to_string(),
+            (false, _) | (true, false) => "未設定 Not set up. Click Set up… and choose your Google Drive folder.".to_string(),
             (true, true) => match last {
                 Some(t) => format!("已連線 Connected. Last sync {} UTC. Syncs daily.", pretty_time(t)),
                 None => "已連線 Connected. Not synced yet.".to_string(),
@@ -450,6 +448,34 @@ mod win {
         Some(String::from_utf16_lossy(&buf[..n]))
     }
 
+    /// Folder picker (the standard Windows one), starting in `start` if given.
+    unsafe fn folder_dialog(title: &str, start: Option<&std::path::Path>) -> Option<PathBuf> {
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+            SIGDN_FILESYSPATH,
+        };
+        let hwnd = with_app(|a| a.hwnd)?;
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        let t = wz(title);
+        let _ = dlg.SetTitle(PCWSTR(t.as_ptr()));
+        if let Some(dir) = start {
+            let d = wz(&dir.display().to_string());
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(d.as_ptr()), None) {
+                let _ = dlg.SetFolder(&item);
+            }
+        }
+        dlg.Show(Some(hwnd)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+        path.map(PathBuf::from)
+    }
+
     unsafe fn message(text: &str, caption: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
         let hwnd = with_app(|a| a.hwnd);
         let t = wz(text);
@@ -457,79 +483,22 @@ mod win {
         MessageBoxW(hwnd, PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), style)
     }
 
+    /// Sync setup: pick the folder that Google Drive for desktop keeps in sync
+    /// (normally G:\\My Drive). A RustPinyin folder is used inside it.
     unsafe fn drive_setup() {
         let dir = with_app(|a| a.user_dir.clone()).unwrap_or_default();
-        // Easiest way: a folder kept in sync by Google Drive for desktop.
-        let found = pinyin_core::drive_folder::detect_drive_folders();
-        if let Some(my_drive) = found.first() {
-            let target = my_drive.join("RustPinyin");
-            let r = message(
-                &format!(
-                    "Google Drive for desktop is installed.\n\nSync your dictionary through this folder?\n{}\n\n\
-                     Yes: use it (recommended, nothing else to set up).\n\
-                     No: sign in to Google from the browser instead (advanced).",
-                    target.display()
-                ),
-                "Google Drive setup",
-                MB_YESNOCANCEL | MB_ICONQUESTION,
-            );
-            if r == IDCANCEL {
-                return;
-            }
-            if r == IDYES {
-                run_ctl("Setting up the Google Drive folder", vec!["drive".into(), "folder".into(), target.display().to_string()]);
-                return;
-            }
+        let current = pinyin_core::drive_folder::sync_folder(&dir);
+        let start = current
+            .as_ref()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .or_else(|| pinyin_core::drive_folder::detect_drive_folders().into_iter().next());
+        let Some(picked) = folder_dialog("Choose your Google Drive folder (e.g. G:\\My Drive)", start.as_deref()) else { return };
+        let target = if picked.file_name().is_some_and(|n| n.eq_ignore_ascii_case("RustPinyin")) {
+            picked
         } else {
-            let r = message(
-                "The easiest way to sync is Google Drive for desktop (free from Google): \
-                 install it, sign in, then click Set up… again.\n\n\
-                 Yes: open the Google Drive for desktop download page.\n\
-                 No: sign in to Google from the browser instead (advanced: needs your own Google Cloud client).",
-                "Google Drive setup",
-                MB_YESNOCANCEL | MB_ICONQUESTION,
-            );
-            if r == IDCANCEL {
-                return;
-            }
-            if r == IDYES {
-                ShellExecuteW(None, w!("open"), w!("https://www.google.com/drive/download/"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-                return;
-            }
-        }
-        let client = dir.join("google_client.json");
-        if !client.exists() {
-            let r = message(
-                "Google requires your own (free) OAuth client to use Google Drive:\n\n\
-                 1. In Google Cloud Console, create a project.\n\
-                 2. APIs & Services > Library: enable \"Google Drive API\".\n\
-                 3. OAuth consent screen: External; add yourself as a test user.\n\
-                 4. Credentials > Create credentials > OAuth client ID > \"Desktop app\".\n\
-                 5. Download the JSON file.\n\n\
-                 Open Google Cloud Console now? (Choose No if you already have the JSON file.)",
-                "Google Drive setup",
-                MB_YESNOCANCEL | MB_ICONINFORMATION,
-            );
-            if r == IDCANCEL {
-                return;
-            }
-            if r == IDYES {
-                ShellExecuteW(None, w!("open"), w!("https://console.cloud.google.com/apis/credentials"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-                message("When you have downloaded the JSON file, click OK and choose it.", "Google Drive setup", MB_OK | MB_ICONINFORMATION);
-            }
-            let Some(path) = file_dialog(false, "Choose the downloaded OAuth client JSON", "") else { return };
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            if !text.contains("client_id") {
-                message("That file does not look like an OAuth client JSON (no client_id).", "Google Drive setup", MB_OK | MB_ICONWARNING);
-                return;
-            }
-            let _ = std::fs::create_dir_all(&dir);
-            if let Err(e) = std::fs::write(&client, text) {
-                message(&format!("Could not save the client file: {e}"), "Google Drive setup", MB_OK | MB_ICONERROR);
-                return;
-            }
-        }
-        run_ctl("Signing in to Google in your browser", vec!["drive".into(), "sign-in".into()]);
+            picked.join("RustPinyin")
+        };
+        run_ctl("Setting up sync", vec!["drive".into(), "folder".into(), target.display().to_string()]);
     }
 
     unsafe fn on_command(id: i32, notify: u32) {

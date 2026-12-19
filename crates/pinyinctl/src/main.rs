@@ -368,11 +368,17 @@ fn drive(user_dir: &Path, cmd: &[&str]) -> R {
             let dir = drive.join("RustPinyin");
             pinyin_sync::set_sync_folder(user_dir, Some(&dir))?;
             println!("Syncing through {}", dir.display());
+            let mut s = UserStore::open(user_dir);
+            let (l, r, m) = pinyin_sync::sync(user_dir, &mut s)?;
+            println!("Synced: {l} local + {r} in the folder -> {m} words");
             Ok(())
         }
         ["folder", path] => {
             pinyin_sync::set_sync_folder(user_dir, Some(Path::new(path)))?;
             println!("Syncing through {path}");
+            let mut s = UserStore::open(user_dir);
+            let (l, r, m) = pinyin_sync::sync(user_dir, &mut s)?;
+            println!("Synced: {l} local + {r} in the folder -> {m} words");
             Ok(())
         }
         ["list"] => {
