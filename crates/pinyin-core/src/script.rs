@@ -12,6 +12,18 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+/// The user's own Traditional spellings (`simplified<TAB>traditional`), so a
+/// word added as 張三豐 shows as 張三豐 rather than a generic conversion.
+pub const USER_S2T_FILE: &str = "user-s2t.txt";
+
+/// Records the user's Traditional spelling of `simp` in `user_dir`.
+pub fn save_user_spelling(user_dir: &Path, simp: &str, trad: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(user_dir)?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(user_dir.join(USER_S2T_FILE))?;
+    writeln!(f, "{simp}\t{trad}")
+}
+
 pub const S2T_FILE: &str = "s2t.txt";
 
 /// The script candidates are shown in.
@@ -59,6 +71,15 @@ pub struct S2T {
     chars: HashMap<char, Vec<String>>,
     tw: HashMap<char, String>,
     hk: HashMap<char, String>,
+    /// Traditional -> Simplified, built on first use (only tools need it).
+    rev: std::sync::OnceLock<Reverse>,
+}
+
+#[derive(Debug, Default)]
+struct Reverse {
+    phrases: HashMap<String, String>,
+    max_phrase: usize,
+    chars: HashMap<char, char>,
 }
 
 impl S2T {
@@ -98,6 +119,28 @@ impl S2T {
             }
         }
         s
+    }
+
+    /// Adds (or replaces) a phrase conversion, e.g. the user's own Traditional
+    /// spelling of a word they added.
+    pub fn add_phrase(&mut self, simp: &str, trad: &str) {
+        let n = simp.chars().count();
+        if n == 0 || n != trad.chars().count() {
+            return;
+        }
+        self.max_phrase = self.max_phrase.max(n);
+        self.phrases.insert(simp.to_string(), trad.to_string());
+        self.rev.take();
+    }
+
+    /// Adds the user's spellings from a `simplified<TAB>traditional` file.
+    pub fn add_user_phrases(&mut self, path: &Path) {
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        for line in text.lines() {
+            if let Some((s, t)) = line.split_once('\t') {
+                self.add_phrase(s.trim(), t.trim());
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -146,6 +189,80 @@ impl S2T {
         self.variant(script, &out)
     }
 
+    /// Converts Traditional (or mixed) text to Simplified, e.g. a word the user
+    /// typed into "Add word" or an imported word list. Simplified text is
+    /// returned unchanged.
+    pub fn to_simplified(&self, text: &str) -> String {
+        let rev = self.rev.get_or_init(|| self.build_reverse());
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        let mut key = String::new();
+        while i < n {
+            let mut matched = false;
+            for len in (2..=rev.max_phrase.min(n - i)).rev() {
+                key.clear();
+                key.extend(&chars[i..i + len]);
+                if let Some(v) = rev.phrases.get(&key) {
+                    out.push_str(v);
+                    i += len;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                out.push(rev.chars.get(&chars[i]).copied().unwrap_or(chars[i]));
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn build_reverse(&self) -> Reverse {
+        let mut r = Reverse::default();
+        // Phrases that stay the same (乾隆) matter too: they keep 乾 from
+        // turning into 干.
+        for (simp, trad) in &self.phrases {
+            r.max_phrase = r.max_phrase.max(trad.chars().count());
+            let slot = r.phrases.entry(trad.clone()).or_insert_with(|| simp.clone());
+            if simp == trad {
+                slot.clone_from(simp);
+            }
+        }
+        // A Traditional character goes back to the Simplified one that lists it
+        // earliest (its main form). Characters that are themselves Simplified
+        // keys (后, 干, 里) stay as they are.
+        let mut best: HashMap<char, (usize, char)> = HashMap::new();
+        for (&simp, forms) in &self.chars {
+            for (rank, f) in forms.iter().enumerate() {
+                let mut it = f.chars();
+                let (Some(t), None) = (it.next(), it.next()) else { continue };
+                if t == simp || self.chars.contains_key(&t) {
+                    continue;
+                }
+                let slot = best.entry(t).or_insert((rank, simp));
+                if rank < slot.0 || (rank == slot.0 && simp < slot.1) {
+                    *slot = (rank, simp);
+                }
+            }
+        }
+        r.chars = best.into_iter().map(|(t, (_, s))| (t, s)).collect();
+        // Taiwan/Hong Kong forms (裡, 綫) go back through the standard form.
+        for table in [&self.tw, &self.hk] {
+            for (&std, v) in table {
+                let mut it = v.chars();
+                if let (Some(var), None) = (it.next(), it.next()) {
+                    if var != std && !self.chars.contains_key(&var) {
+                        let simp = r.chars.get(&std).copied().unwrap_or(std);
+                        r.chars.entry(var).or_insert(simp);
+                    }
+                }
+            }
+        }
+        r
+    }
+
     /// All forms of `text` to offer as candidates: several for an ambiguous
     /// single character, otherwise the one conversion.
     pub fn forms(&self, text: &str, script: Script) -> Vec<String> {
@@ -184,6 +301,22 @@ pub fn build_s2t(phrases: &str, chars: &str, tw: &str, hk: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod reverse_tests {
+    use super::*;
+
+    #[test]
+    fn traditional_to_simplified() {
+        let t = S2T::parse("P\t头发\t頭髮\nP\t干净\t乾淨\nP\t乾隆\t乾隆\nC\t发\t發 髮\nC\t头\t頭\nC\t干\t幹 乾 干\nC\t张\t張\nC\t里\t裏 里\nC\t丰\t豐 丰\nT\t裏\t裡\n");
+        assert_eq!(t.to_simplified("頭髮"), "头发");
+        assert_eq!(t.to_simplified("乾淨"), "干净");
+        assert_eq!(t.to_simplified("乾隆"), "乾隆");
+        assert_eq!(t.to_simplified("張三豐"), "张三丰");
+        assert_eq!(t.to_simplified("裡面"), "里面");
+        assert_eq!(t.to_simplified("发展"), "发展");
+    }
 }
 
 #[cfg(test)]

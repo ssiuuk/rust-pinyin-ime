@@ -168,3 +168,154 @@ mod tests {
         assert!(split_compact("xyz").is_none());
     }
 }
+
+/// Fuzzy pinyin: sounds treated as the same, for people (and accents) that
+/// don't tell them apart. Off by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fuzzy(pub u8);
+
+impl Fuzzy {
+    pub const Z_ZH: u8 = 1;
+    pub const C_CH: u8 = 2;
+    pub const S_SH: u8 = 4;
+    pub const N_L: u8 = 8;
+    pub const AN_ANG: u8 = 16;
+    pub const EN_ENG: u8 = 32;
+    pub const IN_ING: u8 = 64;
+    /// Each option: bit, settings name, label.
+    pub const OPTIONS: [(u8, &'static str, &'static str); 7] = [
+        (Self::Z_ZH, "z-zh", "z = zh"),
+        (Self::C_CH, "c-ch", "c = ch"),
+        (Self::S_SH, "s-sh", "s = sh"),
+        (Self::N_L, "n-l", "n = l"),
+        (Self::AN_ANG, "an-ang", "an = ang"),
+        (Self::EN_ENG, "en-eng", "en = eng"),
+        (Self::IN_ING, "in-ing", "in = ing"),
+    ];
+
+    pub fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+
+    pub fn is_off(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Parses "z-zh,n-l" (also "all" or "none").
+    pub fn parse(s: &str) -> Fuzzy {
+        let mut bits = 0;
+        for part in s.split([',', ' ', ';']).map(|p| p.trim().to_ascii_lowercase()) {
+            if part == "all" {
+                bits = 0x7f;
+            }
+            for (bit, name, _) in Self::OPTIONS {
+                if part == name || part == name.replace('-', "") {
+                    bits |= bit;
+                }
+            }
+        }
+        Fuzzy(bits)
+    }
+
+    pub fn as_string(self) -> String {
+        Self::OPTIONS.iter().filter(|(b, _, _)| self.has(*b)).map(|(_, n, _)| *n).collect::<Vec<_>>().join(",")
+    }
+
+    /// Other syllables that sound the same as `id` under these options.
+    pub fn alternatives(self, id: SylId) -> Vec<SylId> {
+        if self.is_off() {
+            return Vec::new();
+        }
+        let mut forms = vec![text_of(id).to_string()];
+        let swap_initial = |forms: &mut Vec<String>, long: &str, short: &str| {
+            for f in forms.clone() {
+                if let Some(rest) = f.strip_prefix(long) {
+                    forms.push(format!("{short}{rest}"));
+                } else if let Some(rest) = f.strip_prefix(short) {
+                    forms.push(format!("{long}{rest}"));
+                }
+            }
+        };
+        let swap_final = |forms: &mut Vec<String>, long: &str, short: &str| {
+            for f in forms.clone() {
+                if let Some(stem) = f.strip_suffix(long) {
+                    forms.push(format!("{stem}{short}"));
+                } else if let Some(stem) = f.strip_suffix(short) {
+                    forms.push(format!("{stem}{long}"));
+                }
+            }
+        };
+        if self.has(Self::Z_ZH) {
+            swap_initial(&mut forms, "zh", "z");
+        }
+        if self.has(Self::C_CH) {
+            swap_initial(&mut forms, "ch", "c");
+        }
+        if self.has(Self::S_SH) {
+            swap_initial(&mut forms, "sh", "s");
+        }
+        if self.has(Self::N_L) {
+            swap_initial(&mut forms, "n", "l");
+        }
+        if self.has(Self::AN_ANG) {
+            swap_final(&mut forms, "ang", "an");
+        }
+        if self.has(Self::EN_ENG) {
+            swap_final(&mut forms, "eng", "en");
+        }
+        if self.has(Self::IN_ING) {
+            swap_final(&mut forms, "ing", "in");
+        }
+        let mut out: Vec<SylId> = forms.iter().filter_map(|f| id_of(f)).filter(|&a| a != id).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// For an abbreviation typed as an initial ("z", "zh", "n"): the syllable
+    /// ranges of the initials that sound the same.
+    pub fn initial_alternatives(self, initial: &str) -> Vec<(SylId, SylId)> {
+        let pairs = [(Self::Z_ZH, "zh", "z"), (Self::C_CH, "ch", "c"), (Self::S_SH, "sh", "s"), (Self::N_L, "n", "l")];
+        let mut out = Vec::new();
+        for (bit, long, short) in pairs {
+            if !self.has(bit) {
+                continue;
+            }
+            // "z" already covers "zh..." (it is a prefix), so only zh -> z adds,
+            // and only the plain "z..." syllables are new for it.
+            let other = if initial == long {
+                short
+            } else if initial == short && bit == Self::N_L {
+                long
+            } else {
+                continue;
+            };
+            if let Some(r) = prefix_range(other) {
+                out.push(r);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod fuzzy_tests {
+    use super::*;
+
+    fn names(f: Fuzzy, s: &str) -> Vec<&'static str> {
+        f.alternatives(id_of(s).unwrap()).into_iter().map(text_of).collect()
+    }
+
+    #[test]
+    fn alternatives() {
+        let f = Fuzzy::parse("z-zh,in-ing,n-l");
+        assert_eq!(names(f, "zi"), vec!["zhi"]);
+        assert_eq!(names(f, "zhong"), vec!["zong"]);
+        let mut x = names(f, "nin");
+        x.sort();
+        assert_eq!(x, vec!["lin", "ling", "ning"]);
+        assert!(names(Fuzzy::default(), "zi").is_empty());
+        assert_eq!(Fuzzy::parse("all").0, 0x7f);
+        assert_eq!(Fuzzy::parse(&f.as_string()), f);
+    }
+}

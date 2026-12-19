@@ -9,6 +9,9 @@
 //! client in Google Cloud Console, download its JSON and save it as
 //! `%APPDATA%\RustPinyin\google_client.json` (see README).
 //!
+//! Alternatively, with Google Drive for desktop installed, sync can simply use a
+//! folder in "My Drive" (`sync_folder.txt` names it): no OAuth client needed.
+//!
 //! The old Google Pinyin synced through the Google account "ClientLogin" API,
 //! which Google shut down; this replaces it.
 
@@ -289,50 +292,140 @@ impl DriveFile {
     }
 }
 
-/// Two-way sync: downloads Drive's copy, merges it with the local dictionary,
-/// saves the result locally and uploads it. Returns (local words, remote words,
-/// merged words).
+/// Where the sync files go: Google's Drive API (needs an OAuth client and sign-in)
+/// or a folder that Google Drive for desktop keeps in sync (no setup at all).
+enum Remote {
+    Api(Drive),
+    Folder(PathBuf),
+}
+
+impl Remote {
+    fn open(user_dir: &Path) -> Result<Remote> {
+        if let Some(dir) = sync_folder(user_dir) {
+            std::fs::create_dir_all(&dir).map_err(err(&format!("cannot open the sync folder {}", dir.display())))?;
+            return Ok(Remote::Folder(dir));
+        }
+        Ok(Remote::Api(Drive::connect(user_dir)?))
+    }
+
+    /// Files, newest first.
+    fn list(&self) -> Result<Vec<DriveFile>> {
+        match self {
+            Remote::Api(d) => d.list(),
+            Remote::Folder(dir) => {
+                let mut files: Vec<(std::time::SystemTime, DriveFile)> = std::fs::read_dir(dir)
+                    .map_err(err("cannot read the sync folder"))?
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let meta = e.metadata().ok()?;
+                        let name = e.file_name().into_string().ok()?;
+                        if !meta.is_file() || !name.ends_with(".tsv") {
+                            return None;
+                        }
+                        let modified = meta.modified().ok()?;
+                        let unix = modified.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                        Some((
+                            modified,
+                            DriveFile { id: name.clone(), name, modified: timestamp_name(unix), size: meta.len() },
+                        ))
+                    })
+                    .collect();
+                files.sort_by(|a, b| b.0.cmp(&a.0));
+                Ok(files.into_iter().map(|(_, f)| f).collect())
+            }
+        }
+    }
+
+    fn read(&self, f: &DriveFile) -> Result<Vec<u8>> {
+        match self {
+            Remote::Api(d) => d.download(&f.id),
+            Remote::Folder(dir) => std::fs::read(dir.join(&f.id)).map_err(err("cannot read from the sync folder")),
+        }
+    }
+
+    fn write(&self, name: &str, data: &[u8], existing: Option<&DriveFile>) -> Result<()> {
+        match self {
+            Remote::Api(d) => d.upload(name, data, existing.map(|f| f.id.as_str())).map(|_| ()),
+            Remote::Folder(dir) => {
+                let tmp = dir.join(format!(".{name}.tmp"));
+                std::fs::write(&tmp, data).map_err(err("cannot write to the sync folder"))?;
+                std::fs::rename(&tmp, dir.join(name)).map_err(err("cannot write to the sync folder"))
+            }
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Remote::Api(_) => format!("the {FOLDER_NAME} folder in Google Drive"),
+            Remote::Folder(d) => d.display().to_string(),
+        }
+    }
+}
+
+pub use pinyin_core::drive_folder::{detect_drive_folders, is_configured, set_sync_folder, sync_folder, FOLDER_FILE};
+
+/// Two-way sync: reads the synced copy, merges it with the local dictionary,
+/// saves the result locally and writes it back. Returns (local words, remote
+/// words, merged words).
 pub fn sync(user_dir: &Path, store: &mut UserStore) -> Result<(usize, usize, usize)> {
-    let drive = Drive::connect(user_dir)?;
+    let remote = Remote::open(user_dir)?;
     store.compact().map_err(err("cannot save the local dictionary"))?;
-    let files = drive.list()?;
+    let files = remote.list()?;
     let remote_file = files.iter().find(|f| f.name == SYNC_NAME);
-    let remote = match remote_file {
-        Some(f) => UserData::from_tsv(&String::from_utf8_lossy(&drive.download(&f.id)?)),
+    let theirs = match remote_file {
+        Some(f) => UserData::from_tsv(&String::from_utf8_lossy(&remote.read(f)?)),
         None => UserData::default(),
     };
+    // Drive for desktop keeps both copies of a conflicting edit as
+    // "userdict (1).tsv": fold those in too.
+    let mut merged = store.data().merge(&theirs);
+    let mut remote_n = theirs.entries.len();
+    if let Remote::Folder(dir) = &remote {
+        for f in files.iter().filter(|f| f.name.starts_with("userdict (") && f.name.ends_with(").tsv")) {
+            if let Ok(bytes) = remote.read(f) {
+                let extra = UserData::from_tsv(&String::from_utf8_lossy(&bytes));
+                remote_n += extra.entries.len();
+                merged = merged.merge(&extra);
+                let _ = std::fs::remove_file(dir.join(&f.id));
+            }
+        }
+    }
     let local_n = store.data().entries.len();
-    let merged = store.data().merge(&remote);
-    let counts = (local_n, remote.entries.len(), merged.entries.len());
+    let counts = (local_n, remote_n, merged.entries.len());
     store.replace_all(merged).map_err(err("cannot save the merged dictionary"))?;
-    drive.upload(SYNC_NAME, store.data().to_tsv().as_bytes(), remote_file.map(|f| f.id.as_str()))?;
+    remote.write(SYNC_NAME, store.data().to_tsv().as_bytes(), remote_file)?;
     std::fs::write(user_dir.join("last_sync.txt"), pinyin_core::userdict::now_unix().to_string()).ok();
     Ok(counts)
 }
 
-/// Uploads a dated backup copy. Returns its file name.
+/// Saves a dated backup copy. Returns where it went.
 pub fn backup(user_dir: &Path, store: &mut UserStore) -> Result<String> {
-    let drive = Drive::connect(user_dir)?;
+    let remote = Remote::open(user_dir)?;
     store.compact().map_err(err("cannot save the local dictionary"))?;
     let name = format!("userdict-{}.tsv", timestamp_name(pinyin_core::userdict::now_unix()));
-    drive.upload(&name, store.data().to_tsv().as_bytes(), None)?;
-    Ok(name)
+    remote.write(&name, store.data().to_tsv().as_bytes(), None)?;
+    Ok(format!("{name} in {}", remote.describe()))
 }
 
-/// Restores from a Drive file by name (or the newest backup when `None`), merging
+/// Sync files and backups, newest first.
+pub fn list(user_dir: &Path) -> Result<Vec<DriveFile>> {
+    Remote::open(user_dir)?.list()
+}
+
+/// Restores from a file by name (or the newest backup when `None`), merging
 /// it into the local dictionary unless `replace` is set. Returns the file used.
 pub fn restore(user_dir: &Path, store: &mut UserStore, name: Option<&str>, replace: bool) -> Result<String> {
-    let drive = Drive::connect(user_dir)?;
-    let files = drive.list()?;
+    let remote = Remote::open(user_dir)?;
+    let files = remote.list()?;
     let file = match name {
-        Some(n) => files.iter().find(|f| f.name == n).ok_or_else(|| format!("no file named {n} in Drive folder {FOLDER_NAME}"))?,
+        Some(n) => files.iter().find(|f| f.name == n).ok_or_else(|| format!("no file named {n} in {}", remote.describe()))?,
         None => files
             .iter()
             .find(|f| f.name.starts_with("userdict-"))
             .or_else(|| files.iter().find(|f| f.name == SYNC_NAME))
-            .ok_or("no backups found in Google Drive")?,
+            .ok_or_else(|| format!("no backups found in {}", remote.describe()))?,
     };
-    let data = UserData::from_tsv(&String::from_utf8_lossy(&drive.download(&file.id)?));
+    let data = UserData::from_tsv(&String::from_utf8_lossy(&remote.read(file)?));
     let merged = if replace { data } else { store.data().merge(&data) };
     store.replace_all(merged).map_err(err("cannot save the dictionary"))?;
     Ok(file.name.clone())
@@ -434,6 +527,34 @@ pub fn user_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_sync_merges_and_backs_up() {
+        use pinyin_core::syllable::parse_key;
+        use pinyin_core::userdict::Op;
+        let base = std::env::temp_dir().join(format!("rp-folder-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (pc1, pc2, shared) = (base.join("pc1"), base.join("pc2"), base.join("My Drive").join("RustPinyin"));
+        for pc in [&pc1, &pc2] {
+            set_sync_folder(pc, Some(&shared)).unwrap();
+        }
+        assert_eq!(sync_folder(&pc1).as_deref(), Some(shared.as_path()));
+        let mut a = UserStore::open(&pc1);
+        a.record(Op::Add, "張三豐", &parse_key("zhang san feng").unwrap());
+        let mut b = UserStore::open(&pc2);
+        b.record(Op::Add, "絕絕子", &parse_key("jue jue zi").unwrap());
+        sync(&pc1, &mut a).unwrap();
+        let (_, remote, merged) = sync(&pc2, &mut b).unwrap();
+        assert_eq!((remote, merged), (1, 2));
+        sync(&pc1, &mut a).unwrap();
+        assert_eq!(a.data().entries.len(), 2);
+        let name = backup(&pc1, &mut a).unwrap();
+        assert!(name.starts_with("userdict-"));
+        assert!(list(&pc1).unwrap().iter().any(|f| f.name == "userdict.tsv"));
+        set_sync_folder(&pc1, None).unwrap();
+        assert!(sync_folder(&pc1).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn encoding() {

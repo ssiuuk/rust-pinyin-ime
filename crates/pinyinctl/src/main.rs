@@ -27,6 +27,9 @@ USAGE:
                                          Google/Sogou/QQ text exports)
   pinyinctl update [--force]             Download new popular phrases (sources.txt)
   pinyinctl drive sign-in|sign-out       Connect or disconnect Google Drive
+  pinyinctl drive folder [auto|<path>|off]
+                                         Sync through a Google Drive for desktop folder
+                                         instead (no sign-in setup); auto finds My Drive
   pinyinctl drive sync                   Two-way sync your dictionary with Drive
   pinyinctl drive backup                 Upload a dated backup to Drive
   pinyinctl drive list                   List backups in Drive
@@ -39,7 +42,7 @@ USAGE:
   pinyinctl disable                      Remove it from your keyboards
   pinyinctl set <key> <value>            Change a setting, e.g. set script simplified
                                          (script, switch_key, page_size, full_width_punct,
-                                         start_in_english)
+                                         start_in_english, fuzzy e.g. z-zh,n-l)
   pinyinctl build-s2t <out> <STPhrases> <STCharacters> <TWVariants> <HKVariants>
                                          Build Traditional tables from OpenCC files
   pinyinctl build-dict <out.pyd> <lists...>
@@ -94,7 +97,7 @@ fn run(args: &[String]) -> R {
             println!("Exported {} words to {file}", s.data().active().count());
             Ok(())
         }
-        ["import", file, flags @ ..] => import(&user_dir, Path::new(file), flags.contains(&"--replace")),
+        ["import", file, flags @ ..] => import(&sys_dir, &user_dir, Path::new(file), flags.contains(&"--replace")),
         ["update", flags @ ..] => update(&sys_dir, &user_dir, flags.contains(&"--force")),
         ["drive", cmd @ ..] => drive(&user_dir, cmd),
         ["maintain"] => maintain(&sys_dir, &user_dir),
@@ -128,6 +131,7 @@ fn set_setting(user_dir: &Path, key: &str, value: &str) -> R {
         "page_size" => s.page_size = value.parse::<usize>().map_err(|_| "page_size: 1-9")?.clamp(1, 9),
         "full_width_punct" => s.full_width_punct = matches!(value, "true" | "1" | "yes" | "on"),
         "start_in_english" => s.start_in_english = matches!(value, "true" | "1" | "yes" | "on"),
+        "fuzzy" => s.fuzzy = pinyin_core::syllable::Fuzzy::parse(value),
         _ => return Err(format!("unknown setting {key}")),
     }
     s.save(user_dir).map_err(|e| e.to_string())?;
@@ -154,13 +158,18 @@ fn info(sys_dir: &Path, user_dir: &Path) -> R {
         Some(Ok(d)) => println!("  online layer: {} new phrases", d.len()),
         _ => println!("  online layer: none yet (run `pinyinctl update`)"),
     }
-    println!("  Google Drive: {}", if pinyin_sync::is_signed_in(user_dir) { "signed in" } else { "not signed in" });
+    match pinyin_sync::sync_folder(user_dir) {
+        Some(f) => println!("  Google Drive: syncing through folder {}", f.display()),
+        None => println!("  Google Drive: {}", if pinyin_sync::is_signed_in(user_dir) { "signed in" } else { "not set up" }),
+    }
     Ok(())
 }
 
 fn try_convert(sys_dir: &Path, user_dir: &Path, words: &[&str]) -> R {
     let mut engine = Engine::load(sys_dir, user_dir);
-    engine.script = pinyin_core::Settings::load(user_dir).script;
+    let settings = pinyin_core::Settings::load(user_dir);
+    engine.script = settings.script;
+    engine.fuzzy = settings.fuzzy;
     if !engine.has_system_dictionary() {
         eprintln!("warning: no system dictionary at {}", sys_dir.join("sys.pyd").display());
     }
@@ -209,7 +218,7 @@ fn try_convert(sys_dir: &Path, user_dir: &Path, words: &[&str]) -> R {
     engine.user.compact().map_err(|e| e.to_string())
 }
 
-fn import(user_dir: &Path, file: &Path, replace: bool) -> R {
+fn import(sys_dir: &Path, user_dir: &Path, file: &Path, replace: bool) -> R {
     let text = read_text_any(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let words = parse_word_list(&text);
     if words.is_empty() {
@@ -222,7 +231,16 @@ fn import(user_dir: &Path, file: &Path, replace: bool) -> R {
     let mut incoming = if ours { UserData::from_tsv(&text) } else { UserData::default() };
     if !ours {
         let now = now_unix();
+        // Words are kept in Simplified (shown in your chosen script), so
+        // Traditional word lists, e.g. from Google Pinyin, are converted.
+        let s2t = pinyin_core::script::S2T::load(&sys_dir.join(pinyin_core::script::S2T_FILE));
         for (w, k, c) in &words {
+            let simp = s2t.as_ref().map(|t| t.to_simplified(w)).unwrap_or_else(|| w.clone());
+            if &simp != w && s2t.as_ref().map(|t| t.convert(&simp, pinyin_core::Script::Traditional)).as_ref() != Some(w) {
+                // Keep the list's own Traditional spelling for display.
+                let _ = pinyin_core::script::save_user_spelling(user_dir, &simp, w);
+            }
+            let w = &simp;
             incoming
                 .entries
                 .insert((k.clone(), w.clone()), UserEntry { count: (*c).clamp(1, 50), last_used: now, custom: false, deleted: false });
@@ -314,18 +332,51 @@ fn drive(user_dir: &Path, cmd: &[&str]) -> R {
         ["sync"] => {
             let mut s = UserStore::open(user_dir);
             let (l, r, m) = pinyin_sync::sync(user_dir, &mut s)?;
-            println!("Synced: {l} local + {r} in Drive -> {m} words");
+            println!("Synced: {l} local + {r} in Google Drive -> {m} words");
             Ok(())
         }
         ["backup"] => {
             let mut s = UserStore::open(user_dir);
             let name = pinyin_sync::backup(user_dir, &mut s)?;
-            println!("Uploaded {name} to the RustPinyin folder in Google Drive");
+            println!("Saved {name}");
+            Ok(())
+        }
+        ["folder"] => {
+            match pinyin_sync::sync_folder(user_dir) {
+                Some(f) => println!("Syncing through the folder {}", f.display()),
+                None => println!("No sync folder set (using the Google Drive API if signed in)."),
+            }
+            let found = pinyin_sync::detect_drive_folders();
+            if found.is_empty() {
+                println!("Google Drive for desktop: no \"My Drive\" folder found.");
+            }
+            for f in found {
+                println!("Found Google Drive for desktop: {}", f.display());
+            }
+            Ok(())
+        }
+        ["folder", "off"] => {
+            pinyin_sync::set_sync_folder(user_dir, None)?;
+            println!("Sync folder cleared.");
+            Ok(())
+        }
+        ["folder", "auto"] => {
+            let drive = pinyin_sync::detect_drive_folders()
+                .into_iter()
+                .next()
+                .ok_or("Google Drive for desktop was not found. Install it from google.com/drive/download and sign in, or give a folder path.")?;
+            let dir = drive.join("RustPinyin");
+            pinyin_sync::set_sync_folder(user_dir, Some(&dir))?;
+            println!("Syncing through {}", dir.display());
+            Ok(())
+        }
+        ["folder", path] => {
+            pinyin_sync::set_sync_folder(user_dir, Some(Path::new(path)))?;
+            println!("Syncing through {path}");
             Ok(())
         }
         ["list"] => {
-            let d = pinyin_sync::Drive::connect(user_dir)?;
-            for f in d.list()? {
+            for f in pinyin_sync::list(user_dir)? {
                 println!("{}  {}  {} bytes", f.modified, f.name, f.size);
             }
             Ok(())
@@ -338,7 +389,7 @@ fn drive(user_dir: &Path, cmd: &[&str]) -> R {
             println!("Restored from {used}");
             Ok(())
         }
-        _ => Err("usage: pinyinctl drive sign-in|sign-out|sync|backup|list|restore [name] [--replace]".into()),
+        _ => Err("usage: pinyinctl drive sign-in|sign-out|folder [auto|<path>|off]|sync|backup|list|restore [name] [--replace]".into()),
     }
 }
 
@@ -348,7 +399,7 @@ fn maintain(sys_dir: &Path, user_dir: &Path) -> R {
     if let Err(e) = update(sys_dir, user_dir, false) {
         eprintln!("update: {e}");
     }
-    if pinyin_sync::is_signed_in(user_dir) {
+    if pinyin_sync::is_configured(user_dir) {
         match pinyin_sync::sync(user_dir, &mut s) {
             Ok((_, _, m)) => println!("Google Drive sync: {m} words"),
             Err(e) => eprintln!("Google Drive sync: {e}"),

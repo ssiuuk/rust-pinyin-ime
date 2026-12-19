@@ -21,6 +21,8 @@ const PARTIAL_PENALTY: f32 = 1.5;
 /// Prefer fewer, longer words in a sentence.
 const LONE_INITIAL_PENALTY: f32 = 3.0;
 const WORD_PENALTY: f32 = 2.0;
+/// Cost of each syllable matched only through fuzzy pinyin.
+const FUZZY_PENALTY: f32 = 1.0;
 const UNKNOWN_LOGP: f32 = -40.0;
 const MAX_CANDIDATES: usize = 200;
 
@@ -30,6 +32,8 @@ struct SylEdge {
     end: usize,
     range: (SylId, SylId),
     partial: bool,
+    /// Matched only through a fuzzy pinyin option.
+    fuzzy: bool,
 }
 
 /// One word in the lattice.
@@ -92,10 +96,13 @@ pub struct Engine {
     pub user: UserStore,
     /// Script of the candidates shown (Traditional by default).
     pub script: crate::script::Script,
+    /// Fuzzy pinyin options (off by default).
+    pub fuzzy: syllable::Fuzzy,
     s2t: Option<crate::script::S2T>,
     user_dir: Option<PathBuf>,
     online_name: Option<PathBuf>,
     layers_stamp: Vec<(PathBuf, Option<SystemTime>)>,
+    user_s2t_stamp: Option<SystemTime>,
 }
 
 impl Engine {
@@ -106,10 +113,12 @@ impl Engine {
             layers,
             user,
             script: crate::script::Script::default(),
+            fuzzy: syllable::Fuzzy::default(),
             s2t: None,
             user_dir: None,
             online_name: None,
             layers_stamp: Vec::new(),
+            user_s2t_stamp: None,
         }
     }
 
@@ -121,6 +130,10 @@ impl Engine {
         let sys = SysDict::open(&sys_dir.join("sys.pyd")).ok();
         let mut e = Engine::new(sys, Vec::new(), UserStore::open(user_dir));
         e.s2t = crate::script::S2T::load(&sys_dir.join(crate::script::S2T_FILE));
+        if let Some(t) = e.s2t.as_mut() {
+            t.add_user_phrases(&user_dir.join(crate::script::USER_S2T_FILE));
+        }
+        e.user_s2t_stamp = std::fs::metadata(user_dir.join(crate::script::USER_S2T_FILE)).and_then(|m| m.modified()).ok();
         e.user_dir = Some(user_dir.to_path_buf());
         e.refresh();
         e
@@ -154,6 +167,14 @@ impl Engine {
         if stamp != self.layers_stamp {
             self.layers = load_layers(&dir);
             self.layers_stamp = stamp;
+        }
+        let spellings = dir.join(crate::script::USER_S2T_FILE);
+        let t = std::fs::metadata(&spellings).and_then(|m| m.modified()).ok();
+        if t != self.user_s2t_stamp {
+            if let Some(s2t) = self.s2t.as_mut() {
+                s2t.add_user_phrases(&spellings);
+            }
+            self.user_s2t_stamp = t;
         }
     }
 
@@ -251,7 +272,7 @@ impl Engine {
         if n == 0 {
             return Conversion::default();
         }
-        let edges = syllable_edges(&input);
+        let edges = syllable_edges(&input, self.fuzzy);
         let words = self.word_lattice(&input, &edges);
 
         // Viterbi over byte positions.
@@ -441,6 +462,7 @@ impl Engine {
             cuts.push(e.end);
             if self.has_prefix(ranges) {
                 let p = partials + e.partial as usize;
+                let fuzzy_cost = if e.fuzzy { FUZZY_PENALTY } else { 0.0 };
                 // A lone initial standing for one character is a weak guess;
                 // abbreviations should form words ("zs" -> 知识, not 张是).
                 let lone = if ranges.len() == 1 && e.partial && e.range.0 != e.range.1 {
@@ -454,7 +476,7 @@ impl Engine {
                         end: e.end,
                         word: hit.word,
                         key: hit.key,
-                        score: hit.logp - PARTIAL_PENALTY * p as f32 - lone,
+                        score: hit.logp - PARTIAL_PENALTY * p as f32 - lone - fuzzy_cost,
                         cuts: cuts.clone(),
                         user,
                         partial_mid: p > 0 && e.end < input.len(),
@@ -500,7 +522,19 @@ impl Engine {
     }
 
     /// Adds a custom word, e.g. a name. `pinyin` is space or apostrophe separated.
+    /// Traditional text to Simplified (unchanged without the conversion table).
+    /// Words are stored in Simplified and shown in the chosen script.
+    pub fn to_simplified(&self, text: &str) -> String {
+        match &self.s2t {
+            Some(t) => t.to_simplified(text),
+            None => text.to_string(),
+        }
+    }
+
     pub fn add_custom(&mut self, word: &str, pinyin: &str) -> Result<(), String> {
+        let typed = word.trim();
+        let simp = self.to_simplified(typed);
+        let word = &simp;
         let key = syllable::parse_key(pinyin)
             .or_else(|| syllable::split_compact(pinyin))
             .ok_or_else(|| format!("'{pinyin}' is not valid pinyin"))?;
@@ -508,6 +542,15 @@ impl Engine {
             return Err(format!("'{word}' has {} characters but '{pinyin}' has {} syllables", word.chars().count(), key.len()));
         }
         self.user.record(Op::Add, word, &key);
+        if typed != simp {
+            // Keep the user's own Traditional spelling for display.
+            if let Some(t) = self.s2t.as_mut() {
+                t.add_phrase(&simp, typed);
+            }
+            if let Some(dir) = &self.user_dir {
+                let _ = crate::script::save_user_spelling(dir, &simp, typed);
+            }
+        }
         Ok(())
     }
 
@@ -555,7 +598,7 @@ pub fn layer_from_counts(words: Vec<(String, Vec<SylId>, u32)>) -> MemDict {
 }
 
 /// All syllable edges starting at each byte position.
-fn syllable_edges(input: &str) -> Vec<Vec<SylEdge>> {
+fn syllable_edges(input: &str, fuzzy: syllable::Fuzzy) -> Vec<Vec<SylEdge>> {
     let n = input.len();
     let mut edges = vec![Vec::new(); n + 1];
     for start in 0..n {
@@ -570,18 +613,26 @@ fn syllable_edges(input: &str) -> Vec<Vec<SylEdge>> {
             let end = start + len;
             let at_end = end == n || input.as_bytes()[end] == b'\'';
             if let Some(id) = syllable::id_of(s) {
-                edges[start].push(SylEdge { end, range: (id, id), partial: false });
+                edges[start].push(SylEdge { end, range: (id, id), partial: false, fuzzy: false });
+                for alt in fuzzy.alternatives(id) {
+                    edges[start].push(SylEdge { end, range: (alt, alt), partial: false, fuzzy: true });
+                }
                 // Still typing ("zhan" -> "zhang"): also offer longer syllables.
                 if end == n {
                     if let Some(r) = syllable::prefix_range(s) {
                         if r.0 != r.1 {
-                            edges[start].push(SylEdge { end, range: r, partial: true });
+                            edges[start].push(SylEdge { end, range: r, partial: true, fuzzy: false });
                         }
                     }
                 }
             } else if let Some(r) = syllable::prefix_range(s) {
                 if syllable::is_initial(s) || at_end {
-                    edges[start].push(SylEdge { end, range: r, partial: true });
+                    edges[start].push(SylEdge { end, range: r, partial: true, fuzzy: false });
+                    if syllable::is_initial(s) {
+                        for alt in fuzzy.initial_alternatives(s) {
+                            edges[start].push(SylEdge { end, range: alt, partial: true, fuzzy: true });
+                        }
+                    }
                 }
             }
         }
@@ -730,6 +781,20 @@ pub(crate) mod tests {
         assert_eq!(c.candidates[0].parts[0].text, "张");
         e.script = crate::script::Script::Simplified;
         assert_eq!(e.convert("zhang").candidates[0].text, "张");
+    }
+
+    #[test]
+    fn fuzzy_pinyin() {
+        let mut e = test_engine();
+        e.script = crate::script::Script::Simplified;
+        let c = e.convert("zongguo");
+        assert!(c.candidates.iter().all(|c| c.text != "中国"));
+        e.fuzzy = syllable::Fuzzy::parse("z-zh");
+        let c = e.convert("zongguo");
+        assert_eq!(c.candidates[0].text, "中国");
+        // Exact matches still win over fuzzy ones.
+        let c = e.convert("zhongguo");
+        assert_eq!(c.candidates[0].text, "中国");
     }
 
     #[test]

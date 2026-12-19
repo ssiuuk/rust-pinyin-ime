@@ -40,11 +40,18 @@ TYPING
   Ctrl+Delete            remove the highlighted learned word (or hide a word)
   Punctuation            Chinese punctuation in Chinese mode: ，。？！“”《》、
 
+FUZZY PINYIN
+  If you don't distinguish some sounds, tick them in Settings > Fuzzy pinyin:
+  z=zh, c=ch, s=sh, n=l, an=ang, en=eng, in=ing. Then zongguo also gives 中國.
+  Or:  pinyinctl set fuzzy z-zh,s-sh,in-ing      (pinyinctl set fuzzy none to clear)
+
 LEARNING
   Every word you choose moves up the list. When you build a phrase from several
   choices (张 then 三), the phrase 张三 is remembered and formed automatically
   next time. Add names and terms by hand:
-      pinyinctl add 张三丰 zhang san feng
+      pinyinctl add 張三豐 zhang san feng
+  Words can be added or imported in Traditional or Simplified; they are offered
+  in both scripts, and your own Traditional spelling is kept.
 
 YOUR DICTIONARY: EXPORT, IMPORT, GOOGLE DRIVE
   Use Settings (or the taskbar menu) > Import / Export, or from a command prompt:
@@ -53,7 +60,16 @@ YOUR DICTIONARY: EXPORT, IMPORT, GOOGLE DRIVE
       Also reads Google Pinyin, Sogou, QQ and Rime text exports:
       one word per line with its pinyin and an optional count.
 
-  Google Drive sync (one-time setup, about 5 minutes):
+  Google Drive sync, the easy way (Google Drive for desktop):
+   1. Install Google Drive for desktop (https://www.google.com/drive/download/)
+      and sign in. Your Drive appears as a drive, usually G:\My Drive.
+   2. In Settings, click Google Drive > Set up… and choose Yes.
+      (Or: pinyinctl drive folder auto)
+  Your words are kept in My Drive\RustPinyin\userdict.tsv and merged with every
+  PC that uses the same folder, daily or with Sync now. Any folder works:
+      pinyinctl drive folder "D:\Dropbox\RustPinyin"      pinyinctl drive folder off
+
+  Google Drive sync without Drive for desktop (one-time setup, about 5 minutes):
    1. Go to https://console.cloud.google.com/ and create a project.
    2. APIs & Services > Library: enable "Google Drive API".
    3. APIs & Services > OAuth consent screen: choose External, fill in the app
@@ -65,8 +81,8 @@ YOUR DICTIONARY: EXPORT, IMPORT, GOOGLE DRIVE
       (or save it as %APPDATA%\RustPinyin\google_client.json and run
       pinyinctl drive sign-in).
   Then:
-      pinyinctl drive sync          two-way sync now (also runs daily)
-      pinyinctl drive backup        upload a dated backup
+      pinyinctl drive sync          two-way sync now (also runs daily; both ways)
+      pinyinctl drive backup        save a dated backup
       pinyinctl drive list          list backups
       pinyinctl drive restore       merge the newest backup back in
   Files are kept in a "RustPinyin" folder in your Drive. The app can only see

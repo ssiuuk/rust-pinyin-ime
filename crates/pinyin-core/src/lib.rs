@@ -1,6 +1,7 @@
 //! Platform-independent core of the Rust Pinyin IME: syllables, dictionaries,
 //! sentence forming, learning, the typing session and online-update parsing.
 
+pub mod drive_folder;
 pub mod engine;
 pub mod lexicon;
 pub mod script;

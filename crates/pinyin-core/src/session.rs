@@ -90,6 +90,8 @@ pub struct Settings {
     pub switch_key: SwitchKey,
     /// Start in English mode.
     pub start_in_english: bool,
+    /// Fuzzy pinyin options.
+    pub fuzzy: crate::syllable::Fuzzy,
 }
 
 pub const SETTINGS_FILE: &str = "settings.ini";
@@ -112,6 +114,7 @@ impl Settings {
                 ("script", v) => s.script = crate::script::Script::parse(v).unwrap_or(s.script),
                 ("switch_key", v) => s.switch_key = SwitchKey::parse(v).unwrap_or(s.switch_key),
                 ("start_in_english", v) => s.start_in_english = matches!(v, "true" | "1" | "yes"),
+                ("fuzzy", v) => s.fuzzy = crate::syllable::Fuzzy::parse(v),
                 _ => {}
             }
         }
@@ -129,12 +132,15 @@ impl Settings {
              switch_key={}\n\
              start_in_english={}\n\
              page_size={}\n\
-             full_width_punct={}\n",
+             full_width_punct={}\n\
+             # fuzzy pinyin, comma separated: z-zh,c-ch,s-sh,n-l,an-ang,en-eng,in-ing\n\
+             fuzzy={}\n",
             self.script.as_str(),
             self.switch_key.as_str(),
             self.start_in_english,
             self.page_size,
-            self.full_width_punct
+            self.full_width_punct,
+            self.fuzzy.as_string()
         );
         let p = user_dir.join(SETTINGS_FILE);
         let tmp = p.with_extension("ini.tmp");
@@ -159,6 +165,7 @@ impl Default for Settings {
             script: crate::script::Script::default(),
             switch_key: SwitchKey::default(),
             start_in_english: false,
+            fuzzy: crate::syllable::Fuzzy::default(),
         }
     }
 }
@@ -499,6 +506,7 @@ impl Session {
 
     fn reconvert(&mut self, engine: &mut Engine) {
         engine.script = self.settings.script;
+        engine.fuzzy = self.settings.fuzzy;
         self.conv = engine.convert(&self.raw[self.consumed..]);
         self.highlight = 0;
     }

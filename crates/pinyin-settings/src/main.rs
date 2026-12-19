@@ -47,6 +47,8 @@ mod win {
     const ID_PUNCT: i32 = 102;
     const ID_ENGLISH_START: i32 = 103;
     const ID_PAGE: i32 = 104;
+    /// Fuzzy pinyin checkboxes: ID_FUZZY + index into Fuzzy::OPTIONS.
+    const ID_FUZZY: i32 = 110;
     const ID_IMPORT: i32 = 200;
     const ID_EXPORT: i32 = 201;
     const ID_WORD: i32 = 202;
@@ -220,7 +222,7 @@ mod win {
         let st = 0; // SS_LEFT
 
         // Typing
-        child(hwnd, w!("BUTTON"), "輸入 Typing", BS_GROUPBOX, -1, 12, 8, 456, 156, s);
+        child(hwnd, w!("BUTTON"), "輸入 Typing", BS_GROUPBOX, -1, 12, 8, 456, 196, s);
         child(hwnd, w!("STATIC"), "輸出文字 Output:", st, -1, 24, 32, 150, 20, s);
         let c = child(hwnd, w!("COMBOBOX"), "", combo, ID_SCRIPT, 180, 28, 276, 200, s);
         for (i, (sc, label)) in SCRIPTS.iter().enumerate() {
@@ -250,35 +252,40 @@ mod win {
         set_check(p, settings.full_width_punct);
         let e = child(hwnd, w!("BUTTON"), "預設英文 Start in English", check, ID_ENGLISH_START, 280, 124, 180, 22, s);
         set_check(e, settings.start_in_english);
+        child(hwnd, w!("STATIC"), "模糊音 Fuzzy pinyin (treat as the same sound):", st, -1, 24, 152, 420, 20, s);
+        for (i, (bit, _, label)) in pinyin_core::syllable::Fuzzy::OPTIONS.iter().enumerate() {
+            let h = child(hwnd, w!("BUTTON"), label, check, ID_FUZZY + i as i32, 24 + 62 * i as i32, 174, 60, 22, s);
+            set_check(h, settings.fuzzy.has(*bit));
+        }
 
         // Dictionary
-        child(hwnd, w!("BUTTON"), "詞庫 Dictionary", BS_GROUPBOX, -1, 12, 172, 456, 100, s);
-        child(hwnd, w!("BUTTON"), "匯入 Import…", btn, ID_IMPORT, 24, 194, 140, 28, s);
-        child(hwnd, w!("BUTTON"), "匯出 Export…", btn, ID_EXPORT, 172, 194, 140, 28, s);
-        child(hwnd, w!("STATIC"), "新詞 Add word:", st, -1, 24, 236, 100, 20, s);
-        child(hwnd, w!("EDIT"), "", edit, ID_WORD, 124, 232, 110, 24, s);
-        child(hwnd, w!("EDIT"), "", edit, ID_PINYIN, 240, 232, 140, 24, s);
-        child(hwnd, w!("BUTTON"), "加入 Add", btn, ID_ADD, 386, 231, 70, 26, s);
+        child(hwnd, w!("BUTTON"), "詞庫 Dictionary", BS_GROUPBOX, -1, 12, 212, 456, 100, s);
+        child(hwnd, w!("BUTTON"), "匯入 Import…", btn, ID_IMPORT, 24, 234, 140, 28, s);
+        child(hwnd, w!("BUTTON"), "匯出 Export…", btn, ID_EXPORT, 172, 234, 140, 28, s);
+        child(hwnd, w!("STATIC"), "新詞 Add word:", st, -1, 24, 276, 100, 20, s);
+        child(hwnd, w!("EDIT"), "", edit, ID_WORD, 124, 272, 110, 24, s);
+        child(hwnd, w!("EDIT"), "", edit, ID_PINYIN, 240, 272, 140, 24, s);
+        child(hwnd, w!("BUTTON"), "加入 Add", btn, ID_ADD, 386, 271, 70, 26, s);
 
         // Google Drive
-        child(hwnd, w!("BUTTON"), "Google Drive 同步 Sync", BS_GROUPBOX, -1, 12, 280, 456, 104, s);
-        child(hwnd, w!("STATIC"), "", st, ID_DRIVE_STATUS, 24, 302, 432, 20, s);
-        child(hwnd, w!("BUTTON"), "設定 Set up…", btn, ID_DRIVE_SETUP, 24, 340, 104, 28, s);
-        child(hwnd, w!("BUTTON"), "同步 Sync now", btn, ID_SYNC, 134, 340, 104, 28, s);
-        child(hwnd, w!("BUTTON"), "備份 Back up", btn, ID_BACKUP, 244, 340, 70, 28, s);
-        child(hwnd, w!("BUTTON"), "還原 Restore", btn, ID_RESTORE, 320, 340, 70, 28, s);
-        child(hwnd, w!("BUTTON"), "登出 Sign out", btn, ID_SIGNOUT, 396, 340, 62, 28, s);
+        child(hwnd, w!("BUTTON"), "Google Drive 同步 Sync", BS_GROUPBOX, -1, 12, 320, 456, 104, s);
+        child(hwnd, w!("STATIC"), "", st, ID_DRIVE_STATUS, 24, 342, 432, 20, s);
+        child(hwnd, w!("BUTTON"), "設定 Set up…", btn, ID_DRIVE_SETUP, 24, 380, 104, 28, s);
+        child(hwnd, w!("BUTTON"), "同步 Sync now", btn, ID_SYNC, 134, 380, 104, 28, s);
+        child(hwnd, w!("BUTTON"), "備份 Back up", btn, ID_BACKUP, 244, 380, 70, 28, s);
+        child(hwnd, w!("BUTTON"), "還原 Restore", btn, ID_RESTORE, 320, 380, 70, 28, s);
+        child(hwnd, w!("BUTTON"), "停用 Turn off", btn, ID_SIGNOUT, 396, 380, 62, 28, s);
 
         // Updates
-        child(hwnd, w!("BUTTON"), "流行詞 Popular phrases", BS_GROUPBOX, -1, 12, 392, 456, 64, s);
-        child(hwnd, w!("BUTTON"), "立即更新 Update now", btn, ID_UPDATE, 24, 416, 160, 28, s);
-        child(hwnd, w!("STATIC"), "Checked weekly from rime-ice and Sogou.", st, -1, 196, 422, 260, 20, s);
+        child(hwnd, w!("BUTTON"), "流行詞 Popular phrases", BS_GROUPBOX, -1, 12, 432, 456, 64, s);
+        child(hwnd, w!("BUTTON"), "立即更新 Update now", btn, ID_UPDATE, 24, 456, 160, 28, s);
+        child(hwnd, w!("STATIC"), "Checked weekly from rime-ice and Sogou.", st, -1, 196, 462, 260, 20, s);
 
-        child(hwnd, w!("STATIC"), "", st, ID_STATUS, 14, 470, 360, 40, s);
-        child(hwnd, w!("BUTTON"), "關閉 Close", btn, ID_CLOSE, 384, 470, 84, 28, s);
+        child(hwnd, w!("STATIC"), "", st, ID_STATUS, 14, 510, 360, 40, s);
+        child(hwnd, w!("BUTTON"), "關閉 Close", btn, ID_CLOSE, 384, 510, 84, 28, s);
 
         // Size the window to fit the client area.
-        let mut rc = windows::Win32::Foundation::RECT { left: 0, top: 0, right: (480.0 * s) as i32, bottom: (516.0 * s) as i32 };
+        let mut rc = windows::Win32::Foundation::RECT { left: 0, top: 0, right: (480.0 * s) as i32, bottom: (556.0 * s) as i32 };
         let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, false, WINDOW_EX_STYLE::default(), dpi);
         let _ = SetWindowPos(hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
         refresh_drive_status();
@@ -320,6 +327,15 @@ mod win {
         let has_client = dir.join("google_client.json").exists();
         let signed_in = dir.join("google_token.bin").exists();
         let last = std::fs::read_to_string(dir.join("last_sync.txt")).ok().and_then(|s| s.trim().parse::<u64>().ok());
+        let folder = pinyin_core::drive_folder::sync_folder(&dir);
+        let when = match last {
+            Some(t) => format!("Last sync {} UTC. Syncs daily.", pretty_time(t)),
+            None => "Not synced yet.".to_string(),
+        };
+        if let Some(f) = folder {
+            set_text(ID_DRIVE_STATUS, &format!("已連線 Using {}. {when}", f.display()));
+            return;
+        }
         let text = match (has_client, signed_in) {
             (false, _) => "未設定 Not set up. Click Set up… (one-time, about 5 minutes).".to_string(),
             (true, false) => "未登入 Not signed in. Click Set up… to sign in.".to_string(),
@@ -443,6 +459,44 @@ mod win {
 
     unsafe fn drive_setup() {
         let dir = with_app(|a| a.user_dir.clone()).unwrap_or_default();
+        // Easiest way: a folder kept in sync by Google Drive for desktop.
+        let found = pinyin_core::drive_folder::detect_drive_folders();
+        if let Some(my_drive) = found.first() {
+            let target = my_drive.join("RustPinyin");
+            let r = message(
+                &format!(
+                    "Google Drive for desktop is installed.\n\nSync your dictionary through this folder?\n{}\n\n\
+                     Yes: use it (recommended, nothing else to set up).\n\
+                     No: sign in to Google from the browser instead (advanced).",
+                    target.display()
+                ),
+                "Google Drive setup",
+                MB_YESNOCANCEL | MB_ICONQUESTION,
+            );
+            if r == IDCANCEL {
+                return;
+            }
+            if r == IDYES {
+                run_ctl("Setting up the Google Drive folder", vec!["drive".into(), "folder".into(), target.display().to_string()]);
+                return;
+            }
+        } else {
+            let r = message(
+                "The easiest way to sync is Google Drive for desktop (free from Google): \
+                 install it, sign in, then click Set up… again.\n\n\
+                 Yes: open the Google Drive for desktop download page.\n\
+                 No: sign in to Google from the browser instead (advanced: needs your own Google Cloud client).",
+                "Google Drive setup",
+                MB_YESNOCANCEL | MB_ICONQUESTION,
+            );
+            if r == IDCANCEL {
+                return;
+            }
+            if r == IDYES {
+                ShellExecuteW(None, w!("open"), w!("https://www.google.com/drive/download/"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                return;
+            }
+        }
         let client = dir.join("google_client.json");
         if !client.exists() {
             let r = message(
@@ -500,6 +554,17 @@ mod win {
                 let on = checked(ID_ENGLISH_START);
                 save_settings(|s| s.start_in_english = on);
             }
+            id if (ID_FUZZY..ID_FUZZY + 7).contains(&id) => {
+                let (bit, _, _) = pinyin_core::syllable::Fuzzy::OPTIONS[(id - ID_FUZZY) as usize];
+                let on = checked(id);
+                save_settings(|s| {
+                    if on {
+                        s.fuzzy.0 |= bit
+                    } else {
+                        s.fuzzy.0 &= !bit
+                    }
+                });
+            }
             ID_IMPORT => {
                 if let Some(f) = file_dialog(false, "Import a word list", "") {
                     run_ctl("Importing", vec!["import".into(), f]);
@@ -534,7 +599,14 @@ mod win {
                     run_ctl("Restoring", vec!["drive".into(), "restore".into()]);
                 }
             }
-            ID_SIGNOUT => run_ctl("Signing out", vec!["drive".into(), "sign-out".into()]),
+            ID_SIGNOUT => {
+                let dir = with_app(|a| a.user_dir.clone()).unwrap_or_default();
+                if pinyin_core::drive_folder::sync_folder(&dir).is_some() {
+                    run_ctl("Turning off folder sync", vec!["drive".into(), "folder".into(), "off".into()]);
+                } else {
+                    run_ctl("Signing out", vec!["drive".into(), "sign-out".into()]);
+                }
+            }
             ID_UPDATE => run_ctl("Downloading popular phrases", vec!["update".into(), "--force".into()]),
             ID_CLOSE => {
                 if let Some(h) = with_app(|a| a.hwnd) {
