@@ -26,6 +26,8 @@ and [docs/README.txt](docs/README.txt) for the user guide.
   exports, in Traditional or Simplified (your Traditional spelling is kept). **Google Drive**
   two-way sync, dated backups and restore: through a Google Drive for desktop folder (no setup),
   or the Drive API (OAuth 2.0, `drive.file`).
+- **No pinyin needed** to add or import words: readings come from the `pinyin` crate
+  (mozillazg/rust-pinyin), with the dictionary choosing between readings (长城 → chang cheng).
 - **Fuzzy pinyin** options: z/zh, c/ch, s/sh, n/l, an/ang, en/eng, in/ing.
 - **New popular phrases** from the internet weekly (rime-ice updates, Sogou's
   "网络流行新词" list; configurable in `sources.txt`), plus drop-in word lists.

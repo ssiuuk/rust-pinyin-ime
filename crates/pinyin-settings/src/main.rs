@@ -552,10 +552,14 @@ mod win {
             ID_ADD => {
                 let word = get_text(ID_WORD);
                 let py = get_text(ID_PINYIN);
-                if word.is_empty() || py.is_empty() {
-                    set_text(ID_STATUS, "Type a word and its pinyin, e.g. 張三豐 and zhang san feng.");
+                if word.is_empty() {
+                    set_text(ID_STATUS, "Type a word, e.g. 張三豐. Pinyin is optional (worked out if left empty).");
                 } else {
-                    run_ctl("Adding", vec!["add".into(), word, py]);
+                    let mut args = vec!["add".to_string(), word];
+                    if !py.is_empty() {
+                        args.push(py);
+                    }
+                    run_ctl("Adding", args);
                     set_text(ID_WORD, "");
                     set_text(ID_PINYIN, "");
                 }

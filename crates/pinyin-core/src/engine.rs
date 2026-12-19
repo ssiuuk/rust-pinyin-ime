@@ -522,6 +522,16 @@ impl Engine {
     }
 
     /// Adds a custom word, e.g. a name. `pinyin` is space or apostrophe separated.
+    /// How likely `word` is with exactly this pinyin, if any dictionary
+    /// (or the user) knows it: used to pick readings for words typed without pinyin.
+    pub fn word_score(&self, word: &str, key: &[SylId]) -> Option<f32> {
+        if key.is_empty() {
+            return None;
+        }
+        let ranges: Vec<(SylId, SylId)> = key.iter().map(|&k| (k, k)).collect();
+        self.words_for(&ranges).into_iter().filter(|(h, _)| h.word == word).map(|(h, _)| h.logp).reduce(f32::max)
+    }
+
     /// Traditional text to Simplified (unchanged without the conversion table).
     /// Words are stored in Simplified and shown in the chosen script.
     pub fn to_simplified(&self, text: &str) -> String {

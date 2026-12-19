@@ -22,4 +22,6 @@ Rust crates
 windows / windows-core / windows-sys (MIT or Apache-2.0), memmap2 (MIT or
 Apache-2.0), ureq (MIT or Apache-2.0), rustls and its dependencies (Apache-2.0,
 ISC, MIT), serde_json (MIT or Apache-2.0), sha2 (MIT or Apache-2.0), base64 (MIT
-or Apache-2.0), getrandom (MIT or Apache-2.0), embed-resource (MIT).
+or Apache-2.0), getrandom (MIT or Apache-2.0), embed-resource (MIT),
+pinyin by mozillazg (MIT; includes pinyin-data, MIT), used by pinyinctl to work
+out the pinyin of words added or imported without it.

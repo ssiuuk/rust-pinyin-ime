@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/pinyin-core", "crates/pinyin-sync", "crates/pinyinctl", "crates/pinyin-tsf", "crates/pinyin-settings"]
 
 [workspace.package]
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 license = "MIT"
 rust-version = "1.89"

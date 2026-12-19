@@ -5,6 +5,8 @@
 //! updates and Google Drive sync. The installer schedules `pinyinctl maintain`
 //! to run regularly.
 
+mod reading;
+
 use pinyin_core::lexicon::{write_sys_dict, SysDict};
 use pinyin_core::syllable::{format_key, parse_key, split_compact};
 use pinyin_core::update::{install_online_layer, load_sources, parse_source};
@@ -20,7 +22,8 @@ pinyinctl - Rust Pinyin IME companion
 USAGE:
   pinyinctl info                         Show folders and dictionary sizes
   pinyinctl try [pinyin...]              Convert pinyin (interactive when no input)
-  pinyinctl add <word> <pinyin>          Add a custom word, e.g. add 张三 zhang'san
+  pinyinctl add <word> [pinyin]          Add a custom word, e.g. add 張三豐 (pinyin worked out)
+  pinyinctl pinyin <word>...             Show the pinyin the IME would use for words
   pinyinctl forget <word> <pinyin>       Remove a learned word or hide a word
   pinyinctl export <file>                Export your dictionary (UTF-8 TSV)
   pinyinctl import <file> [--replace]    Import a word list (this IME's TSV, Rime,
@@ -75,9 +78,23 @@ fn run(args: &[String]) -> R {
         }
         ["info"] => info(&sys_dir, &user_dir),
         ["try", rest @ ..] => try_convert(&sys_dir, &user_dir, rest),
-        ["add", word, py @ ..] if !py.is_empty() => {
+        ["pinyin", words @ ..] if !words.is_empty() => {
+            let e = Engine::load(&sys_dir, &user_dir);
+            for w in words {
+                println!("{w}\t{}", reading::guess(&e, w).unwrap_or_else(|| "?".into()));
+            }
+            Ok(())
+        }
+        ["add", word, py @ ..] => {
             let mut e = Engine::load(&sys_dir, &user_dir);
-            e.add_custom(word, &py.join(" "))?;
+            let py = if py.is_empty() {
+                let g = reading::guess(&e, word).ok_or_else(|| format!("cannot tell the pinyin of {word}; add it, e.g. pinyinctl add {word} ni hao"))?;
+                println!("Pinyin: {g}");
+                g
+            } else {
+                py.join(" ")
+            };
+            e.add_custom(word, &py)?;
             e.user.compact().map_err(|e| e.to_string())?;
             println!("Added {word}");
             Ok(())
@@ -220,9 +237,24 @@ fn try_convert(sys_dir: &Path, user_dir: &Path, words: &[&str]) -> R {
 
 fn import(sys_dir: &Path, user_dir: &Path, file: &Path, replace: bool) -> R {
     let text = read_text_any(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let words = parse_word_list(&text);
+    let mut words = parse_word_list(&text);
+    // Lines with just a word (no pinyin): work the pinyin out.
+    let bare = words_without_pinyin(&text);
+    if !bare.is_empty() {
+        let e = Engine::load(sys_dir, user_dir);
+        let mut unknown = 0;
+        for w in bare {
+            match reading::guess(&e, &w).and_then(|p| parse_key(&p)) {
+                Some(k) => words.push((w, k, 1)),
+                None => unknown += 1,
+            }
+        }
+        if unknown > 0 {
+            println!("{unknown} words skipped: pinyin unknown");
+        }
+    }
     if words.is_empty() {
-        return Err("no words with pinyin found in that file".into());
+        return Err("no words found in that file".into());
     }
     let mut s = UserStore::open(user_dir);
     s.compact().map_err(|e| e.to_string())?;
@@ -251,6 +283,23 @@ fn import(sys_dir: &Path, user_dir: &Path, file: &Path, replace: bool) -> R {
     s.replace_all(merged).map_err(|e| e.to_string())?;
     println!("Imported {n} words{}", if replace { " (replaced your dictionary)" } else { "" });
     Ok(())
+}
+
+/// Words on lines that have no pinyin (and no count), e.g. a plain word list.
+fn words_without_pinyin(text: &str) -> Vec<String> {
+    let is_cjk = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') || line.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let word = line.split(['\t', ',', ' ']).next().unwrap_or("").trim();
+        if !word.is_empty() && word.chars().all(is_cjk) && word.chars().count() <= 12 {
+            out.push(word.to_string());
+        }
+    }
+    out
 }
 
 fn download(url: &str) -> Result<Vec<u8>, String> {

@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Command-line companion for the Rust Pinyin IME: dictionaries, updates, Google Drive sync"
 
 [dependencies]
+pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
 pinyin-core = { path = "../pinyin-core" }
 pinyin-sync = { path = "../pinyin-sync" }
 ureq = "3"

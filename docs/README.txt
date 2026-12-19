@@ -62,7 +62,10 @@ LEARNING
   Every word you choose moves up the list. When you build a phrase from several
   choices (张 then 三), the phrase 张三 is remembered and formed automatically
   next time. Add names and terms by hand:
-      pinyinctl add 張三豐 zhang san feng
+      pinyinctl add 張三豐 zhang san feng      (or just: pinyinctl add 張三豐)
+  The pinyin is optional: pinyinctl add 周杰倫 works it out (for characters
+  with several readings, like 長 or 行, from the words around them), and word
+  lists with just one word per line can be imported.
   Words can be added or imported in Traditional or Simplified; they are offered
   in both scripts, and your own Traditional spelling is kept.
 

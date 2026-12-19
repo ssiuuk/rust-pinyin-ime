@@ -294,15 +294,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "pinyin"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e225f595052d9c46045755be4b8d7950b6d9f3c33e0c0b74ba58f11bbfa8c64b"
+
+[[package]]
 name = "pinyin-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "memmap2",
 ]
 
 [[package]]
 name = "pinyin-settings"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "embed-resource",
  "pinyin-core",
@@ -311,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "pinyin-sync"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "base64",
  "getrandom 0.4.4",
@@ -324,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "pinyin-tsf"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "embed-resource",
  "pinyin-core",
@@ -334,8 +340,9 @@ dependencies = [
 
 [[package]]
 name = "pinyinctl"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
+ "pinyin",
  "pinyin-core",
  "pinyin-sync",
  "ureq",
