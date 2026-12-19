@@ -41,13 +41,23 @@ and [docs/README.txt](docs/README.txt) for the user guide.
 ```sh
 # Linux (cross-compile) – Ubuntu packages: gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 nsis
 rustup target add x86_64-pc-windows-gnu i686-pc-windows-gnu
-./scripts/build-release.sh          # -> dist/RustPinyin-Setup-0.1.0.exe
+./scripts/build-release.sh          # -> dist/RustPinyin-Setup-<version>.exe
 
 # Windows (Git Bash, Visual Studio Build Tools + NSIS)
 rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
 TOOLCHAIN=msvc ./scripts/build-release.sh
 ```
-The GitHub Actions workflow in `.github/workflows/build.yml` does the Windows build on push.
+### Releases (GitHub Actions)
+`.github/workflows/build.yml` cross-builds on Ubuntu:
+
+- **Push to `main` / pull request:** runs the tests and builds the installer
+  (downloadable from the run's *Artifacts* for 14 days, versioned `X.Y.Z-dev.N`).
+- **Publishing a release:** create a release on GitHub with a tag such as
+  `v0.2.2` and press *Publish*. The workflow builds that version and attaches
+  `RustPinyin-Setup-0.2.2.exe` and a `.zip` of it to the release (a few minutes).
+
+Remember to bump `version` in `Cargo.toml` and `crates/pinyin-tsf/rustpinyin.rc`
+so the DLL's file version matches the release.
 
 Try the engine on any OS:
 ```sh

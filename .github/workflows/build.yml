@@ -1,19 +1,84 @@
 name: build
-on: [push, pull_request, workflow_dispatch]
+
+# - Every push to main and every pull request: run the tests and build the
+#   installer, kept as a workflow artifact for 14 days.
+# - Publishing a GitHub release (tag like v0.2.2): build with that version and
+#   attach the installer (.exe and .zip) to the release.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+
 jobs:
-  windows:
-    runs-on: windows-latest
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # to upload files to the release
     steps:
       - uses: actions/checkout@v4
-      - run: rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
-      - name: Build, test and package
-        shell: bash
-        env:
-          TOOLCHAIN: msvc
+
+      - name: Install cross-compilers and NSIS
         run: |
-          export PATH="$PATH:/c/Program Files (x86)/NSIS"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 nsis zip
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-gnu i686-pc-windows-gnu
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Work out the version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            base=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+            v="${base}-dev.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Version: $v"
+
+      - name: Test, build and package
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
           ./scripts/build-release.sh
+          cd dist && zip -q "RustPinyin-Setup-$VERSION.zip" "RustPinyin-Setup-$VERSION.exe"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: RustPinyin-Setup
+          name: RustPinyin-Setup-${{ steps.ver.outputs.version }}
           path: dist/RustPinyin-Setup-*.exe
+          retention-days: 14
+
+      - name: Attach installer to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            "dist/RustPinyin-Setup-$VERSION.exe" \
+            "dist/RustPinyin-Setup-$VERSION.zip" --clobber
